@@ -1,0 +1,15 @@
+#!/bin/sh
+# Load optimizations only inside a game's process tree.
+if [ "$#" -eq 0 ]; then
+    printf '%s\n' 'Usage: steam-game-run command [arguments...]' >&2
+    exit 2
+fi
+
+if [ "${SUNSHINE_GAMESCOPE:-}" != 1 ]; then
+    set -- /usr/bin/mangohud "$@"
+fi
+
+# Keep KDE automatic locking and battery sleep policy unchanged.
+# CachyOS owns the temporary performance-profile hold and its release.
+export GAME_PERFORMANCE_SCREENSAVER_ON=1
+exec /usr/bin/game-performance "$@"

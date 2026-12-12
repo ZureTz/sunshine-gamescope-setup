@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.so
+*.o
+*.log
+*.png
+*.jpg
+gamescope/desktop-capture/desktop-capture

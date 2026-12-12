@@ -1,0 +1,12 @@
+#!/bin/sh
+# Keep preload libraries out of the Steam client and its web helper.
+if [ "${SUNSHINE_GAMESCOPE:-}" != 1 ] && [ -S "${XDG_RUNTIME_DIR:-/run/user/1000}/sunshine-gamescope/control.sock" ]; then
+    /usr/bin/python3 "$HOME/.local/share/sunshine-setup/gamescope/local-steam.py" || exit 1
+fi
+# Synchronize game-only defaults once before Steam starts; no background service.
+/usr/bin/python3 "$HOME/.local/share/steam-game-defaults/apply-game-defaults.py" ||
+    printf '%s\n' 'Steam game defaults could not be updated; starting Steam with existing settings.' >&2
+export XMODIFIERS=@im=fcitx
+export GTK_IM_MODULE=xim
+export SDL_IM_MODULE=fcitx
+exec /usr/bin/steam "$@"
