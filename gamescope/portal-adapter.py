@@ -2,7 +2,7 @@
 """Private ScreenCast adapter for owned Gamescope and local KDE desktop sources.
 Never replaces the desktop session portal. Source changes are explicit app actions.
 """
-import os,sys,socket,signal,subprocess,json,select,mmap
+import os,sys,socket,signal,subprocess,json,select,mmap,struct
 from pathlib import Path
 import dbus,dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
@@ -24,10 +24,23 @@ selected='gamescope'
 desktop_child=None
 desktop_source=None
 gamescope_source=dict(node=node,serial=serial,pid=pid,name='gamescope',width=2560,height=1440,x=0,y=0)
+generation=1
 mode_path=RUNTIME/'capture-mode'
-mode_path.write_bytes(bytes([0]));mode_path.chmod(0o600)
+mode_path.write_bytes(bytes(64));mode_path.chmod(0o600)
 mode_file=mode_path.open('r+b')
-mode=mmap.mmap(mode_file.fileno(),1)
+mode=mmap.mmap(mode_file.fileno(),64)
+
+def write_mode_display(dpy_str,gen):
+    raw=(dpy_str or '').encode('utf-8',errors='ignore')[:55].ljust(56,b'\0')
+    mode[8:64]=raw
+    mode[4:8]=struct.pack('<I',gen)
+
+init_display=''
+if (RUNTIME/'display.json').exists():
+    try:init_display=json.loads((RUNTIME/'display.json').read_text()).get('DISPLAY','')
+    except Exception:pass
+mode[0]=0
+write_mode_display(init_display,generation)
 
 def pipewire_items():
     return json.loads(subprocess.run(['pw-dump'],capture_output=True,text=True,check=True,timeout=3).stdout)
@@ -145,12 +158,22 @@ class Portal(Props):
 path=RUNTIME/'capture.sock';path.unlink(missing_ok=True)
 server=socket.socket(socket.AF_UNIX);server.bind(str(path));path.chmod(0o600);server.listen(3)
 def control(fd,condition):
+    global generation
     conn,_=server.accept()
     with conn:
         conn.settimeout(2)
         try:
-            target=json.loads(conn.makefile('rb').readline())['source']
-            if target=='status':message=json.dumps({'source':selected,'desktop':desktop_source})
+            req=json.loads(conn.makefile('rb').readline())
+            target=req['source']
+            if target=='status':message=json.dumps({'source':selected,'desktop':desktop_source,'gamescope':gamescope_source,'generation':generation})
+            elif target=='update-gamescope':
+                updated=dict(gamescope_source,node=int(req['node']),serial=int(req['serial']),pid=int(req['pid']))
+                verify_source(updated)
+                gamescope_source.update(updated)
+                generation+=1
+                write_mode_display(str(req.get('display','')),generation)
+                print('Updated Gamescope capture source:',gamescope_source['node'],gamescope_source['serial'],'pid:',gamescope_source['pid'],'display:',req.get('display'),flush=True)
+                message='Updated Gamescope capture source.'
             else:message=choose(target)
             result={'ok':True,'message':message}
         except Exception as e:result={'ok':False,'message':str(e)}

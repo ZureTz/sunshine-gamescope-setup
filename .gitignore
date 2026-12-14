@@ -6,3 +6,5 @@ __pycache__/
 *.png
 *.jpg
 gamescope/desktop-capture/desktop-capture
+gamescope/mangohud-stream.conf
+gamescope/input-geometry-build/

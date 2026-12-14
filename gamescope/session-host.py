@@ -8,6 +8,7 @@ from stream_games import terminate_streaming_games
 
 ROOT = Path(__file__).parent
 RUNTIME = Path(os.environ['XDG_RUNTIME_DIR']) / 'sunshine-gamescope'
+CURRENT_HZ = int(os.environ.get('SUNSHINE_GAMESCOPE_HZ', '90'))
 base_env = json.loads((RUNTIME/'desktop-env.json').read_text())
 steam_child = None
 steam_mode = None
@@ -197,7 +198,8 @@ def start_steam(appid=None):
     env['SUNSHINE_GAMESCOPE_MODE'] = mode
     env['SDL_VIDEODRIVER'] = 'x11'
     env['QT_QPA_PLATFORM'] = 'xcb'
-    env['MANGOHUD_CONFIG'] = 'fps_limit=0'
+    env.pop('MANGOHUD_CONFIG', None)
+    env.pop('MANGOHUD_CONFIGFILE', None)
     env['DISABLE_GAMESCOPE_WSI'] = '1'
     env.pop('ENABLE_GAMESCOPE_WSI', None)
     env.pop('LD_PRELOAD', None)
@@ -218,9 +220,9 @@ def start_steam(appid=None):
         if master is not None and master in live:
             steam_mode = mode
             if appid is not None:
-                return f'Steam requested game {appid} directly at 2560x1440, 90 Hz, without Big Picture.'
+                return f'Steam requested game {appid} directly at 2560x1440, {CURRENT_HZ} Hz, without Big Picture.'
             window.unmap(); d.flush()
-            return f'Steam started in Gamescope at {screen.width_in_pixels}x{screen.height_in_pixels}, 90 Hz; capture output is native 2560x1440.'
+            return f'Steam started in Gamescope at {screen.width_in_pixels}x{screen.height_in_pixels}, {CURRENT_HZ} Hz; capture output is native 2560x1440.'
         if steam_child.poll() is not None and not live: break
         time.sleep(.2)
     if restore_desktop and not steam_processes(): launch_desktop()
@@ -237,6 +239,21 @@ def stop_steam(force_games=False):
     restore_desktop = False
     steam_mode = None
     return 'Streaming Steam closed; local Steam restored when needed.'
+
+def prepare_respawn():
+    global restore_desktop, steam_mode
+    if running_games():
+        raise RuntimeError('A Steam game is running; skipping Gamescope respawn.')
+    saved_restore = bool(
+        restore_desktop
+        or any(not inside for _, inside in steam_processes())
+        or desktop_unit_active()
+    )
+    if any(inside for _, inside in steam_processes()):
+        shutdown_steam()
+    restore_desktop = False
+    steam_mode = None
+    return json.dumps({'restore_desktop': saved_restore})
 
 def show_idle():
     # Steam integration chooses apps by Steam ID, not by X11 window ID.
@@ -271,7 +288,7 @@ try:
             while d.pending_events():
                 ev = d.next_event()
                 if ev.type == X.Expose:
-                    window.draw_text(gc, 40, 80, f'Steam streaming - {screen.width_in_pixels}x{screen.height_in_pixels} / 90 Hz')
+                    window.draw_text(gc, 40, 80, f'Steam streaming - {screen.width_in_pixels}x{screen.height_in_pixels} / {CURRENT_HZ} Hz')
                     window.draw_text(gc, 40, 115, 'Choose a game in Moonlight to start playing.')
                     d.flush()
         if server in ready:
@@ -286,7 +303,11 @@ try:
                     elif command == 'start-app': message = start_steam(validate_appid(request.get('appid')))
                     elif command == 'stop': message = stop_steam()
                     elif command == 'end-stream': message = stop_steam(force_games=True)
-                    elif command == 'status': message = json.dumps({'steam':steam_processes(), 'game_running':running_games(), 'display':os.environ['DISPLAY'], 'mode':steam_mode, 'game_appids':sorted(running_game_appids())})
+                    elif command == 'prepare-respawn': message = prepare_respawn()
+                    elif command == 'seed-state':
+                        restore_desktop = bool(request.get('restore_desktop'))
+                        message = f'Seeded restore_desktop={restore_desktop}'
+                    elif command == 'status': message = json.dumps({'steam':steam_processes(), 'game_running':running_games(), 'display':os.environ['DISPLAY'], 'mode':steam_mode, 'game_appids':sorted(running_game_appids()), 'hz':CURRENT_HZ, 'restore_desktop':restore_desktop})
                     else: raise ValueError('Unknown command')
                     result = {'ok':True, 'message':message}
                 except Exception as e: result = {'ok':False, 'message':str(e)}

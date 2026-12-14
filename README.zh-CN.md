@@ -339,3 +339,42 @@ Moonlight 中 HDR 开关启用 10-bit 协商；Gamescope 和游戏保持 SDR，�
 - 连续执行两轮 `start` → `end-stream` 快速切换测试均成功，最后桌面 Steam 正常恢复。
 
 修改前备份：`~/.local/share/sunshine-setup/fix-backup-20261213/`。
+
+
+## 2026-12-14：按 Moonlight 客户端请求动态匹配 Gamescope 刷新率与游戏帧率
+
+为解决 Xbox 客户端请求 60 FPS 时 Gamescope 仍固定以 `-r 90 --framerate-limit 90` 运行、导致游戏按 90 FPS 渲染再被抽帧成 60 FPS 的问题，现已实现按客户端请求帧率（24–240 FPS）动态同步：
+
+1. **启动前同步 Gamescope 刷新率（`SUNSHINE_CLIENT_FPS` + `supervisor.sock`）**：
+   - `gamescope/stream_fps.py` 提供帧率归一化（将 29/59/119/143 等 NTSC 截断值规整为 30/60/120/144）及 MangoHud 配置文件生成。
+   - `gamescope/control.py` 在收到 `start` / `start-app` 时读取 `SUNSHINE_CLIENT_FPS`（或 `--fps`），先通过 `run.py` 暴露的 `supervisor.sock` 调用 `ensure-fps`。
+   - 若当前无游戏运行且目标帧率与运行中的 Gamescope 不同，`run.py` 会通过 `session-host.py` 的 `prepare-respawn` 安全关闭串流 Steam、重建对应 `-r <FPS> --framerate-limit <FPS>` 的 headless Gamescope，并通过 `portal-adapter.py` 的 `update-gamescope` 更新 PipeWire 捕获源。
+   - 也可手动切换：`sunshine-gamescope set-fps 60` / `sunshine-gamescope set-fps 90`。
+2. **游戏内双保险与中途重连热切换（`mangohud-stream.conf`）**：
+   - `~/.local/bin/steam-game-run` 在 `SUNSHINE_GAMESCOPE=1` 下取消 `MANGOHUD_CONFIG` 并设置 `MANGOHUD_CONFIGFILE=~/.local/share/sunshine-setup/gamescope/mangohud-stream.conf`（开启 `no_display` 与 `fps_limit=<FPS>`，不修改本地桌面 `~/.config/MangoHud/MangoHud.conf`）。
+   - `gamescope/private-session.py` 监听 Sunshine 标准输出中的 `CLIENT CONNECTED`、`CLIENT DISCONNECTED` 与 `Sunshine frame pacing` / `Sunshine pacing required` 行，当客户端中途断线并以不同帧率重连（不重跑 `prep-cmd`、不重启正在运行的游戏）时，原子更新 `mangohud-stream.conf`，由游戏内的 MangoHud 热重载新帧率上限。
+3. **输入路由无感重连（`input-route.c` / `input-route.so`）**：
+   - `portal-adapter.py` 将 `/run/user/1000/sunshine-gamescope/capture-mode` 扩展为 64 字节共享内存，写入代际编号 `generation` 与当前 `DISPLAY`；`input-route.c` 在每次转发虚拟键鼠事件前检测代际/`DISPLAY` 变更与 X11 socket 断连，并通过 `XSetIOErrorExitHandler` 安全重连新 Gamescope 的 Xwayland。
+
+修改前备份：`~/.local/share/sunshine-setup/dynamic-fps-backup-20261214/`。
+
+
+## 2026-12-15：修复 Gamescope 窗口化启动器/Steam 大屏触控偏移、手柄鼠标模式无光标及切帧率重连崩溃
+
+排查 Xbox 60 FPS 实测与鼠标/触控失灵问题，定位并修复三个根因（仍保持 pacman 原版 `gamescope 3.17.0-1` 与 `sunshine 2026.1127.15710-1`，无新增后台服务或轮询）：
+
+1. **彻底移除 `libX11`，改用 `libxcb` 消除 Gamescope 切帧率重建时的 `_XIOError` 崩溃**：
+   - 当 Gamescope 因切换目标帧率（如 90 Hz → 60 Hz）重建 `:2` 后，Sunshine 首次发送鼠标事件时，`libX11` 在 `XCloseDisplay` 旧失效连接阶段会直接触发 `_XDefaultIOError` 调用 `exit(1)` 导致 Sunshine 崩溃重启。
+   - `gamescope/input-route.c` 与 `gamescope/build-input-route.sh` 现已完全替换为 `libxcb` + `libxcb-xtest` + `libxcb-xfixes`（`ldd input-route.so` 已不再依赖 `libX11.so`），在检测到 `xcb_connection_has_error` 或 `capture-mode` 代际变更时安全断开重连并自动重放当前输入批次。
+2. **焦点窗口等比缩放逆映射、同批次先移动后点击及原生虚拟触屏拦截（`input-route.c`）**：
+   - Gamescope `wlserver_mousewarp` 期望接收**当前焦点窗口本地坐标** `[0..win_w-1, 0..win_h-1]` 而非 `2560×1440` 输出坐标。此前直接传入 `2560×1440` 导致：Steam 大屏（`1280×800` 等比放大 1.8 倍并带 128 px 左右黑边）出现明显偏移；Rockstar Games Launcher（`1226×600` 云存档冲突弹窗，按钮位于屏幕 `X ≥ 1221, Y ≥ 647`）全部被钳制到窗口右下角 `(1225, 599)` 空白处而完全无响应。
+   - `input-route.c` 现通过 XCB 事件驱动跟踪 `GAMESCOPE_FOCUSED_WINDOW` / `STEAM_OVERLAY` / 输入焦点窗口几何尺寸，将 `2560×1440` 输出坐标精确逆映射回焦点窗口本地坐标；在单次 `write()` 同一批次内确保 `ABS_X`/`ABS_Y` 先于 `BTN_LEFT`/`BTN_TOUCH` 刷新指针位置；同时拦截 `libvirtualhid Touchscreen`（`ABS_MT_*` / `BTN_TOUCH`）与 `libvirtualhid Pen Tablet`，防止在 Gamescope 模式下漏入本地 KDE 桌面。
+3. **无头 Gamescope 光标合成叠加（`input-route.c` + `capture-shm.c`）**：
+   - 无头 Gamescope 的 `paint_pipewire()` 不会绘制硬件/X11 光标，且未输出 `SPA_META_Cursor`，导致 Xbox 手柄鼠标模式移动时画面看不到光标。
+   - `input-route.so` 导出 `gamescope_cursor_overlay`，按 XFixes 通知缓存当前 ARGB 光标并在鼠标/触控活动后 5 秒内（且仅当应用未隐藏光标、非 KDE 桌面模式时）计算等比缩放后的光标叠加块；`capture-shm.so` 挂钩 `glTexSubImage2D`，在 Sunshine 上传 `2560×1440` `GL_BGRA` 帧后紧接上传光标局部子块，无需修改只读 PipeWire `MemFd` 缓冲。
+
+验证：
+- Xbox 实测运行《咩咩启示录》（`1313140`）期间，Gamescope 自动切换为 `60 Hz`、`mangohud-stream.conf` 为 `fps_limit=60`、Sunshine 帧步进 `16.683 ms`，`:2` XPresent 连续 4.0 秒实测渲染 **59.95 FPS**（239 帧，RTX 4060 占用 45% / 49 W）。
+- 隔离无头 Gamescope 自动化验证覆盖：既有 9 点触控/键鼠/KDE 桌面尺寸回归测试全部通过；模拟 Rockstar 启动器 `1226×600` 云存档冲突按钮与复选框、Steam 大屏 `1280×800` 边界点按、多指虚拟触屏点按均达到 `±0 px` 零误差；手柄相对鼠标触发 `glTexSubImage2D` 光标子块叠加（KDE 桌面模式自动禁用）；模拟 Gamescope 重建后重连零崩溃。
+
+修改前备份：`~/.local/share/sunshine-setup/input-fix-backup-20261214/`。注意：替换 `.so` 后需在无游戏运行时重启 `app-dev.lizardbyte.app.Sunshine.service` 方可加载到运行中的 Sunshine 进程。

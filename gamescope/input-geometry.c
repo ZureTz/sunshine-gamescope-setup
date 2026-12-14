@@ -127,7 +127,7 @@ static int host_listener(void (*callback)(void)) {
     if (!dladdr((const void *)callback, &info) || !info.dli_fname) return 0;
     const char *name = strrchr(info.dli_fname, '/');
     name = name ? name + 1 : info.dli_fname;
-    return !strcmp(name, "sunshine") || !strcmp(name, "input-route-check");
+    return !strcmp(name, "sunshine") || !strcmp(name, "input-route-check") || !strcmp(name, "input-route-test");
 }
 
 int wl_proxy_add_listener(struct wl_proxy *proxy, void (**implementation)(void), void *data) {

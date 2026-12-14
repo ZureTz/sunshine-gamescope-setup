@@ -5,9 +5,11 @@ if [ "$#" -eq 0 ]; then
     exit 2
 fi
 
-if [ "${SUNSHINE_GAMESCOPE:-}" != 1 ]; then
-    set -- /usr/bin/mangohud "$@"
+if [ "${SUNSHINE_GAMESCOPE:-}" = 1 ]; then
+    unset MANGOHUD_CONFIG
+    export MANGOHUD_CONFIGFILE="$HOME/.local/share/sunshine-setup/gamescope/mangohud-stream.conf"
 fi
+set -- /usr/bin/mangohud "$@"
 
 # Keep KDE automatic locking and battery sleep policy unchanged.
 # CachyOS owns the temporary performance-profile hold and its release.

@@ -1,10 +1,11 @@
-/* Route ONLY Sunshine's virtual keyboard/mice to its Gamescope Xwayland.
+/* Route ONLY Sunshine's virtual keyboard/mice/touch devices to its Gamescope Xwayland.
  * No physical input is opened or grabbed. Gamepad writes remain unchanged.
  * Build: sh build-input-route.sh
  */
 #define _GNU_SOURCE
-#include <X11/Xlib.h>
-#include <X11/extensions/XTest.h>
+#include <xcb/xcb.h>
+#include <xcb/xtest.h>
+#include <xcb/xfixes.h>
 #include <libevdev/libevdev.h>
 #include <libevdev/libevdev-uinput.h>
 #include <linux/input.h>
@@ -18,54 +19,142 @@
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
+#include <time.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include "input-geometry.h"
 
 #define MAXFD 65536
+#define CUR_MAX_DIM 128
+
+enum route_kind {
+    ROUTE_NONE = 0,
+    ROUTE_KBD = 1,
+    ROUTE_REL_MOUSE = 2,
+    ROUTE_ABS_MOUSE = 3,
+    ROUTE_TOUCHSCREEN = 4,
+    ROUTE_PEN_TABLET = 5,
+};
+
 static _Atomic unsigned char routes[MAXFD];
 static int enabled;
-static Display *display;
+static xcb_connection_t *conn;
+static xcb_window_t root_win;
+static int root_w;
+static int root_h;
+static uint32_t display_generation;
+static char active_display_name[64];
+static uint8_t xfixes_first_event;
+
+static xcb_atom_t atom_gs_focused;
+static xcb_atom_t atom_net_active;
+static xcb_atom_t atom_steam_overlay;
+static xcb_atom_t atom_cursor_visible;
+
+static xcb_window_t focused_win;
+static int win_x;
+static int win_y;
+static int win_w;
+static int win_h;
+static int focus_dirty;
+static uint64_t last_focus_check_ns;
+
+static int cursor_surf_x;
+static int cursor_surf_y;
+static int cursor_pos_valid;
+static uint64_t last_ptr_sync_ns;
+static _Atomic uint64_t last_mouse_ns;
+
+static uint32_t cur_pixels[CUR_MAX_DIM * CUR_MAX_DIM];
+static int cur_w;
+static int cur_h;
+static int cur_xhot;
+static int cur_yhot;
+static int cur_has_alpha;
+static int cursor_dirty;
+
+static size_t capture_mode_size;
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-struct absolute_state { int x, y, min_x, max_x, min_y, max_y, dirty; };
+
+struct absolute_state {
+    int x, y, min_x, max_x, min_y, max_y;
+    int dirty, slot, touch_down, pending_down, pending_up;
+};
 static struct absolute_state absolute[MAXFD];
-/* Shared byte updated only when an application selects a capture source.
- * No file reads, polling or configuration writes in the input hot path.
- * 0 = private Gamescope; 1 = the user's KDE desktop.
+
+/* Shared mmap updated when capture source or Gamescope generation changes.
+ * Byte 0: 0 = private Gamescope; 1 = the user's KDE desktop.
+ * Bytes 4..7: uint32 generation; Bytes 8..63: active Gamescope DISPLAY name.
  */
 static const volatile unsigned char *capture_mode;
 static int desktop_mode(void) { return enabled && capture_mode && *capture_mode == 1; }
 int input_geometry_active(void) { return enabled && !desktop_mode(); }
 
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int clamp_int(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static int round_int(double v) {
+    return (int)(v >= 0.0 ? v + 0.5 : v - 0.5);
+}
+
+static void record_mouse_activity(uint64_t now_ns) {
+    if (!now_ns) now_ns = monotonic_ns();
+    atomic_store_explicit(&last_mouse_ns, now_ns, memory_order_relaxed);
+}
+
 __attribute__((constructor)) static void init_route(void) {
     const char *value = getenv("GAMESCOPE_INPUT_REDIRECT");
     enabled = value && !strcmp(value, "1");
     char exe[4096];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe)-1);
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n < 0) enabled = 0;
     else {
         exe[n] = 0;
         const char *base = strrchr(exe, '/');
-        base = base ? base+1 : exe;
-        if (strcmp(base, "sunshine") && strcmp(base, "input-route-check")) enabled = 0;
+        base = base ? base + 1 : exe;
+        if (strcmp(base, "sunshine") && strcmp(base, "input-route-check") && strcmp(base, "input-route-test"))
+            enabled = 0;
     }
     if (enabled) {
-        XInitThreads();
         if (getenv("GAMESCOPE_INPUT_GEOMETRY")) {
-            Display *geometry = XOpenDisplay(NULL);
-            if (geometry) {
-                int width = DisplayWidth(geometry, 0), height = DisplayHeight(geometry, 0);
-                if (!input_geometry_start(width, height))
-                    fprintf(stderr, "[sunshine-input] Virtual input geometry: %dx%d at 0,0\n", width, height);
-                else fprintf(stderr, "[sunshine-input] Could not start virtual input geometry\n");
-                XCloseDisplay(geometry);
+            int ok = 0;
+            xcb_connection_t *geom = xcb_connect(NULL, NULL);
+            if (geom && !xcb_connection_has_error(geom)) {
+                const xcb_setup_t *setup = xcb_get_setup(geom);
+                xcb_screen_iterator_t it = xcb_setup_roots_iterator(setup);
+                if (it.rem > 0 && it.data) {
+                    int width = it.data->width_in_pixels;
+                    int height = it.data->height_in_pixels;
+                    if (!input_geometry_start(width, height)) {
+                        fprintf(stderr, "[sunshine-input] Virtual input geometry: %dx%d at 0,0\n", width, height);
+                        ok = 1;
+                    }
+                }
             }
+            if (geom) xcb_disconnect(geom);
+            if (!ok) fprintf(stderr, "[sunshine-input] Could not start virtual input geometry\n");
         }
         const char *path = getenv("GAMESCOPE_CAPTURE_MODE");
         if (path) {
             int fd = open(path, O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
-                void *p = mmap(NULL, 1, PROT_READ, MAP_SHARED, fd, 0);
-                if (p != MAP_FAILED) capture_mode = p;
+                struct stat st;
+                size_t map_len = (fstat(fd, &st) == 0 && st.st_size >= 64) ? 64 : 1;
+                void *p = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+                if (p != MAP_FAILED) {
+                    capture_mode = p;
+                    capture_mode_size = map_len;
+                }
                 syscall(SYS_close, fd);
             }
         }
@@ -93,7 +182,7 @@ struct wl_display *wl_display_connect(const char *name) {
 }
 
 int libevdev_uinput_create_from_device(const struct libevdev *dev, int fd,
-                                      struct libevdev_uinput **out) {
+                                       struct libevdev_uinput **out) {
     static int (*real_create)(const struct libevdev *, int, struct libevdev_uinput **);
     if (!real_create) real_create = dlsym(RTLD_NEXT, "libevdev_uinput_create_from_device");
     if (!real_create) return -ENOSYS;
@@ -101,17 +190,31 @@ int libevdev_uinput_create_from_device(const struct libevdev *dev, int fd,
     if (!result && enabled && fd >= 0 && fd < MAXFD) {
         const char *name = libevdev_get_name(dev);
         if (!name) return result;
-        int kind = !strcmp(name, "libvirtualhid Keyboard") ? 1 :
-                   !strcmp(name, "libvirtualhid Mouse") ? 2 :
-                   !strcmp(name, "libvirtualhid Mouse (Absolute)") ? 3 : 0;
-        if (kind == 3) {
+        int kind = !strcmp(name, "libvirtualhid Keyboard") ? ROUTE_KBD :
+                   !strcmp(name, "libvirtualhid Mouse") ? ROUTE_REL_MOUSE :
+                   !strcmp(name, "libvirtualhid Mouse (Absolute)") ? ROUTE_ABS_MOUSE :
+                   !strcmp(name, "libvirtualhid Touchscreen") ? ROUTE_TOUCHSCREEN :
+                   !strcmp(name, "libvirtualhid Pen Tablet") ? ROUTE_PEN_TABLET : ROUTE_NONE;
+        if (kind == ROUTE_ABS_MOUSE || kind == ROUTE_PEN_TABLET) {
             const struct input_absinfo *x = libevdev_get_abs_info(dev, ABS_X);
             const struct input_absinfo *y = libevdev_get_abs_info(dev, ABS_Y);
             absolute[fd] = (struct absolute_state){
                 .min_x = x ? x->minimum : 0, .max_x = x ? x->maximum : 65535,
                 .min_y = y ? y->minimum : 0, .max_y = y ? y->maximum : 65535,
-                .x = x ? x->value : 0, .y = y ? y->value : 0
+                .x = x ? x->value : 0, .y = y ? y->value : 0,
             };
+        } else if (kind == ROUTE_TOUCHSCREEN) {
+            const struct input_absinfo *x = libevdev_get_abs_info(dev, ABS_MT_POSITION_X);
+            const struct input_absinfo *y = libevdev_get_abs_info(dev, ABS_MT_POSITION_Y);
+            if (!x) x = libevdev_get_abs_info(dev, ABS_X);
+            if (!y) y = libevdev_get_abs_info(dev, ABS_Y);
+            absolute[fd] = (struct absolute_state){
+                .min_x = x ? x->minimum : 0, .max_x = x ? x->maximum : 65535,
+                .min_y = y ? y->minimum : 0, .max_y = y ? y->maximum : 65535,
+                .x = x ? x->value : 0, .y = y ? y->value : 0,
+            };
+        } else if (kind) {
+            memset(&absolute[fd], 0, sizeof(absolute[fd]));
         }
         atomic_store(&routes[fd], kind);
         if (kind) fprintf(stderr, "[gamescope-input] Routing %s to %s\n", name, getenv("DISPLAY"));
@@ -119,79 +222,593 @@ int libevdev_uinput_create_from_device(const struct libevdev *dev, int fd,
     return result;
 }
 
-static int open_display(void) {
-    if (display) return 1;
-    display = XOpenDisplay(NULL);
-    if (!display) return 0;
-    int a, b, c, d;
-    if (!XTestQueryExtension(display, &a, &b, &c, &d)) {
-        XCloseDisplay(display); display = NULL; return 0;
+static uint32_t current_generation(void) {
+    if (!capture_mode || capture_mode_size < 64) return 0;
+    uint32_t gen;
+    memcpy(&gen, (const void *)(capture_mode + 4), sizeof(gen));
+    return gen;
+}
+
+static const char *target_display_name(char buf[56]) {
+    if (capture_mode && capture_mode_size >= 64) {
+        memcpy(buf, (const void *)(capture_mode + 8), 55);
+        buf[55] = '\0';
+        if (buf[0] != '\0') return buf;
     }
-    XTestGrabControl(display, True);
+    return getenv("DISPLAY");
+}
+
+static xcb_atom_t intern_atom_sync(xcb_connection_t *c, const char *name) {
+    xcb_intern_atom_cookie_t ck = xcb_intern_atom(c, 0, (uint16_t)strlen(name), name);
+    xcb_intern_atom_reply_t *rep = xcb_intern_atom_reply(c, ck, NULL);
+    xcb_atom_t atom = rep ? rep->atom : XCB_NONE;
+    free(rep);
+    return atom;
+}
+
+static int get_cardinal_prop(xcb_connection_t *c, xcb_window_t w, xcb_atom_t prop, uint32_t *out) {
+    if (!c || w == XCB_NONE || prop == XCB_NONE) return 0;
+    xcb_get_property_cookie_t ck = xcb_get_property(c, 0, w, prop, XCB_ATOM_CARDINAL, 0, 1);
+    xcb_get_property_reply_t *rep = xcb_get_property_reply(c, ck, NULL);
+    int ok = 0;
+    if (rep && rep->format == 32 && xcb_get_property_value_length(rep) >= 4) {
+        memcpy(out, xcb_get_property_value(rep), 4);
+        ok = 1;
+    }
+    free(rep);
+    return ok;
+}
+
+static void sync_pointer_to_surface(uint64_t now_ns) {
+    if (!conn || root_win == XCB_NONE) return;
+    xcb_query_pointer_cookie_t ck = xcb_query_pointer(conn, root_win);
+    xcb_query_pointer_reply_t *qp = xcb_query_pointer_reply(conn, ck, NULL);
+    if (qp) {
+        int max_sx = win_w > 0 ? win_w - 1 : 0;
+        int max_sy = win_h > 0 ? win_h - 1 : 0;
+        cursor_surf_x = clamp_int((int)qp->root_x - win_x, 0, max_sx);
+        cursor_surf_y = clamp_int((int)qp->root_y - win_y, 0, max_sy);
+        cursor_pos_valid = 1;
+        last_ptr_sync_ns = now_ns;
+        free(qp);
+    }
+}
+
+static void refresh_cursor_image(void) {
+    cursor_dirty = 0;
+    if (!conn || !xfixes_first_event) return;
+    xcb_xfixes_get_cursor_image_cookie_t ck = xcb_xfixes_get_cursor_image(conn);
+    xcb_xfixes_get_cursor_image_reply_t *rep = xcb_xfixes_get_cursor_image_reply(conn, ck, NULL);
+    if (!rep) return;
+
+    int rw = rep->width;
+    int rh = rep->height;
+    int len = xcb_xfixes_get_cursor_image_cursor_image_length(rep);
+    const uint32_t *src = xcb_xfixes_get_cursor_image_cursor_image(rep);
+    if (rw <= 0 || rh <= 0 || !src || len < rw * rh) {
+        cur_w = 0;
+        cur_h = 0;
+        cur_has_alpha = 0;
+        free(rep);
+        return;
+    }
+
+    int cw = rw < CUR_MAX_DIM ? rw : CUR_MAX_DIM;
+    int ch = rh < CUR_MAX_DIM ? rh : CUR_MAX_DIM;
+    int has_alpha = 0;
+    for (int y = 0; y < ch; ++y) {
+        for (int x = 0; x < cw; ++x) {
+            uint32_t px = src[y * rw + x];
+            cur_pixels[y * cw + x] = px;
+            if (px & 0xff000000u) has_alpha = 1;
+        }
+    }
+    cur_w = cw;
+    cur_h = ch;
+    cur_xhot = clamp_int(rep->xhot, 0, cw > 0 ? cw - 1 : 0);
+    cur_yhot = clamp_int(rep->yhot, 0, ch > 0 ? ch - 1 : 0);
+    cur_has_alpha = has_alpha;
+    free(rep);
+}
+
+static xcb_window_t walk_to_top_level(xcb_connection_t *c, xcb_window_t w) {
+    xcb_window_t cur = w;
+    for (int depth = 0; depth < 16 && cur != XCB_NONE && cur != root_win; ++depth) {
+        xcb_query_tree_cookie_t ck = xcb_query_tree(c, cur);
+        xcb_query_tree_reply_t *rep = xcb_query_tree_reply(c, ck, NULL);
+        if (!rep) break;
+        xcb_window_t parent = rep->parent;
+        free(rep);
+        if (parent == root_win) return cur;
+        if (parent == XCB_NONE) break;
+        cur = parent;
+    }
+    return cur;
+}
+
+static void refresh_focus_geometry(uint64_t now_ns) {
+    focus_dirty = 0;
+    last_focus_check_ns = now_ns;
+    if (!conn || root_win == XCB_NONE) return;
+
+    xcb_window_t target = XCB_NONE;
+    xcb_get_input_focus_reply_t *frep = xcb_get_input_focus_reply(conn, xcb_get_input_focus(conn), NULL);
+    xcb_window_t input_focus = XCB_NONE;
+    if (frep) {
+        if (frep->focus != XCB_NONE && frep->focus != XCB_INPUT_FOCUS_POINTER_ROOT && frep->focus != root_win)
+            input_focus = frep->focus;
+        free(frep);
+    }
+
+    uint32_t ov = 0;
+    if (input_focus != XCB_NONE && get_cardinal_prop(conn, input_focus, atom_steam_overlay, &ov) && ov != 0) {
+        target = input_focus;
+    } else {
+        uint32_t gw = 0;
+        if (get_cardinal_prop(conn, root_win, atom_gs_focused, &gw) && gw != 0)
+            target = (xcb_window_t)gw;
+        else if (input_focus != XCB_NONE)
+            target = walk_to_top_level(conn, input_focus);
+    }
+
+    if (target != XCB_NONE && target != root_win) {
+        xcb_get_geometry_cookie_t gck = xcb_get_geometry(conn, target);
+        xcb_translate_coordinates_cookie_t tck = xcb_translate_coordinates(conn, target, root_win, 0, 0);
+        xcb_get_geometry_reply_t *grep = xcb_get_geometry_reply(conn, gck, NULL);
+        xcb_translate_coordinates_reply_t *trep = xcb_translate_coordinates_reply(conn, tck, NULL);
+        if (grep && grep->width > 0 && grep->height > 0) {
+            int window_changed = (target != focused_win);
+            win_w = grep->width;
+            win_h = grep->height;
+            win_x = trep ? trep->dst_x : grep->x;
+            win_y = trep ? trep->dst_y : grep->y;
+            if (window_changed) {
+                uint32_t mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+                xcb_change_window_attributes(conn, target, XCB_CW_EVENT_MASK, &mask);
+                focused_win = target;
+                sync_pointer_to_surface(now_ns);
+            }
+            free(grep);
+            free(trep);
+            return;
+        }
+        free(grep);
+        free(trep);
+    }
+
+    int reset = (focused_win != XCB_NONE || win_w != root_w || win_h != root_h);
+    focused_win = XCB_NONE;
+    win_x = 0;
+    win_y = 0;
+    win_w = root_w > 0 ? root_w : 1;
+    win_h = root_h > 0 ? root_h : 1;
+    if (reset) sync_pointer_to_surface(now_ns);
+}
+
+static void drain_xcb_events(void) {
+    if (!conn) return;
+    xcb_generic_event_t *ev;
+    while ((ev = xcb_poll_for_event(conn)) != NULL) {
+        uint8_t type = ev->response_type & ~0x80;
+        if (type == XCB_PROPERTY_NOTIFY) {
+            xcb_property_notify_event_t *pe = (xcb_property_notify_event_t *)ev;
+            if (pe->window == root_win &&
+                (pe->atom == atom_gs_focused || pe->atom == atom_net_active))
+                focus_dirty = 1;
+        } else if (type == XCB_CONFIGURE_NOTIFY) {
+            xcb_configure_notify_event_t *ce = (xcb_configure_notify_event_t *)ev;
+            if (focused_win != XCB_NONE && ce->window == focused_win && ce->width > 0 && ce->height > 0) {
+                win_x = ce->x;
+                win_y = ce->y;
+                win_w = ce->width;
+                win_h = ce->height;
+            }
+        } else if (xfixes_first_event && type == (uint8_t)(xfixes_first_event + XCB_XFIXES_CURSOR_NOTIFY)) {
+            cursor_dirty = 1;
+        }
+        free(ev);
+    }
+}
+
+static void ensure_focus_fresh(uint64_t now_ns) {
+    drain_xcb_events();
+    if (focus_dirty || (now_ns - last_focus_check_ns > 200000000ULL))
+        refresh_focus_geometry(now_ns);
+}
+
+static void drop_xcb(void) {
+    if (!conn) return;
+    xcb_disconnect(conn);
+    conn = NULL;
+    root_win = XCB_NONE;
+    root_w = 0;
+    root_h = 0;
+    xfixes_first_event = 0;
+    focused_win = XCB_NONE;
+    win_x = 0;
+    win_y = 0;
+    win_w = 0;
+    win_h = 0;
+    focus_dirty = 0;
+    cursor_dirty = 0;
+    cur_w = 0;
+    cur_h = 0;
+    cur_has_alpha = 0;
+    cursor_pos_valid = 0;
+    last_focus_check_ns = 0;
+    last_ptr_sync_ns = 0;
+    active_display_name[0] = '\0';
+}
+
+static int open_xcb(void) {
+    char wanted_buf[56];
+    const char *wanted = target_display_name(wanted_buf);
+    uint32_t gen = current_generation();
+    if (conn) {
+        if (gen != display_generation ||
+            (wanted && strcmp(wanted, active_display_name) != 0) ||
+            xcb_connection_has_error(conn) != 0) {
+            drop_xcb();
+        } else {
+            return 1;
+        }
+    }
+    if (!wanted || !wanted[0]) return 0;
+
+    xcb_connection_t *c = xcb_connect(wanted, NULL);
+    if (!c || xcb_connection_has_error(c)) {
+        if (c) xcb_disconnect(c);
+        return 0;
+    }
+
+    const xcb_setup_t *setup = xcb_get_setup(c);
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(setup);
+    if (it.rem <= 0 || !it.data) {
+        xcb_disconnect(c);
+        return 0;
+    }
+
+    xcb_test_get_version_cookie_t xt_ck = xcb_test_get_version(c, XCB_TEST_MAJOR_VERSION, XCB_TEST_MINOR_VERSION);
+    xcb_test_get_version_reply_t *xt_rep = xcb_test_get_version_reply(c, xt_ck, NULL);
+    if (!xt_rep) {
+        xcb_disconnect(c);
+        return 0;
+    }
+    free(xt_rep);
+    xcb_test_grab_control(c, 1);
+
+    conn = c;
+    root_win = it.data->root;
+    root_w = it.data->width_in_pixels;
+    root_h = it.data->height_in_pixels;
+    win_w = root_w > 0 ? root_w : 1;
+    win_h = root_h > 0 ? root_h : 1;
+
+    atom_gs_focused = intern_atom_sync(c, "GAMESCOPE_FOCUSED_WINDOW");
+    atom_net_active = intern_atom_sync(c, "_NET_ACTIVE_WINDOW");
+    atom_steam_overlay = intern_atom_sync(c, "STEAM_OVERLAY");
+    atom_cursor_visible = intern_atom_sync(c, "GAMESCOPE_CURSOR_VISIBLE_FEEDBACK");
+
+    uint32_t root_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    xcb_change_window_attributes(c, root_win, XCB_CW_EVENT_MASK, &root_mask);
+
+    const xcb_query_extension_reply_t *xf_ext = xcb_get_extension_data(c, &xcb_xfixes_id);
+    if (xf_ext && xf_ext->present) {
+        xcb_xfixes_query_version_cookie_t vck = xcb_xfixes_query_version(c, 4, 0);
+        xcb_xfixes_query_version_reply_t *vrep = xcb_xfixes_query_version_reply(c, vck, NULL);
+        if (vrep) {
+            xfixes_first_event = xf_ext->first_event;
+            xcb_xfixes_select_cursor_input(c, root_win, XCB_XFIXES_CURSOR_NOTIFY_MASK_DISPLAY_CURSOR);
+            free(vrep);
+        }
+    }
+
+    if (xcb_connection_has_error(c)) {
+        drop_xcb();
+        return 0;
+    }
+
+    display_generation = gen;
+    snprintf(active_display_name, sizeof(active_display_name), "%s", wanted);
+
+    uint64_t now_ns = monotonic_ns();
+    refresh_focus_geometry(now_ns);
+    if (!cursor_pos_valid) sync_pointer_to_surface(now_ns);
+    refresh_cursor_image();
     return 1;
 }
 
 static void button(unsigned int n, int down) {
-    XTestFakeButtonEvent(display, n, down, CurrentTime);
+    xcb_test_fake_input(conn, down ? XCB_BUTTON_PRESS : XCB_BUTTON_RELEASE,
+                        (uint8_t)n, XCB_CURRENT_TIME, XCB_NONE, 0, 0, 0);
 }
 
-static int screen_axis(int value, int minimum, int maximum, int pixels) {
-    if (maximum <= minimum || pixels <= 1) return 0;
+static double output_axis(int value, int minimum, int maximum, int pixels) {
+    if (maximum <= minimum || pixels <= 1) return 0.0;
     if (value < minimum) value = minimum;
     if (value > maximum) value = maximum;
-    return (int)(((long long)value - minimum) * (pixels - 1) / ((long long)maximum - minimum));
+    return ((double)((long long)value - minimum) * (double)(pixels - 1)) / (double)((long long)maximum - minimum);
 }
 
-static void event(unsigned char kind, int fd, const struct input_event *e) {
+static void map_absolute_to_surface(const struct absolute_state *axis, int *out_sx, int *out_sy) {
+    int fw = root_w > 0 ? root_w : 1;
+    int fh = root_h > 0 ? root_h : 1;
+    int sw = win_w > 0 ? win_w : fw;
+    int sh = win_h > 0 ? win_h : fh;
+
+    double out_x = output_axis(axis->x, axis->min_x, axis->max_x, fw);
+    double out_y = output_axis(axis->y, axis->min_y, axis->max_y, fh);
+
+    double sx_ratio = (double)fw / (double)sw;
+    double sy_ratio = (double)fh / (double)sh;
+    double scale = sx_ratio < sy_ratio ? sx_ratio : sy_ratio;
+    if (scale <= 0.0) scale = 1.0;
+
+    double off_x = ((double)fw - (double)sw * scale) * 0.5;
+    double off_y = ((double)fh - (double)sh * scale) * 0.5;
+
+    int sx = round_int((out_x - off_x) / scale);
+    int sy = round_int((out_y - off_y) / scale);
+    *out_sx = clamp_int(sx, 0, sw - 1);
+    *out_sy = clamp_int(sy, 0, sh - 1);
+}
+
+static void flush_absolute(struct absolute_state *axis, uint64_t now_ns) {
+    if (!axis->dirty) return;
+    ensure_focus_fresh(now_ns);
+    int sx = 0, sy = 0;
+    map_absolute_to_surface(axis, &sx, &sy);
+    xcb_test_fake_input(conn, XCB_MOTION_NOTIFY, 0, XCB_CURRENT_TIME, XCB_NONE,
+                        (int16_t)sx, (int16_t)sy, 0);
+    cursor_surf_x = sx;
+    cursor_surf_y = sy;
+    cursor_pos_valid = 1;
+    axis->dirty = 0;
+    record_mouse_activity(now_ns);
+}
+
+static unsigned int map_button_code(unsigned char kind, uint16_t code) {
+    if (kind == ROUTE_PEN_TABLET) {
+        if (code == BTN_TOUCH || code == BTN_LEFT) return 1;
+        if (code == BTN_STYLUS2 || code == BTN_MIDDLE) return 2;
+        if (code == BTN_STYLUS || code == BTN_RIGHT) return 3;
+        return 0;
+    }
+    return code == BTN_LEFT ? 1 : code == BTN_MIDDLE ? 2 :
+           code == BTN_RIGHT ? 3 : code == BTN_SIDE ? 8 :
+           code == BTN_EXTRA ? 9 : 0;
+}
+
+static void event(unsigned char kind, int fd, const struct input_event *e, uint64_t now_ns) {
     struct absolute_state *axis = &absolute[fd];
     if (e->type == EV_KEY) {
-        if (kind == 1) {
+        if (kind == ROUTE_KBD) {
             if (e->code <= 247 && e->value != 2)
-                XTestFakeKeyEvent(display, e->code + 8, e->value != 0, CurrentTime);
+                xcb_test_fake_input(conn, e->value ? XCB_KEY_PRESS : XCB_KEY_RELEASE,
+                                    (uint8_t)(e->code + 8), XCB_CURRENT_TIME, XCB_NONE, 0, 0, 0);
+        } else if (kind == ROUTE_TOUCHSCREEN) {
+            if (e->code == BTN_TOUCH) {
+                if (e->value != 0) {
+                    if (!axis->touch_down) {
+                        axis->pending_down = 1;
+                        axis->pending_up = 0;
+                    }
+                } else {
+                    if (axis->touch_down) {
+                        axis->pending_up = 1;
+                        axis->pending_down = 0;
+                    } else {
+                        axis->pending_down = 0;
+                    }
+                }
+            }
         } else {
-            unsigned int n = e->code == BTN_LEFT ? 1 : e->code == BTN_MIDDLE ? 2 :
-                             e->code == BTN_RIGHT ? 3 : e->code == BTN_SIDE ? 8 :
-                             e->code == BTN_EXTRA ? 9 : 0;
-            if (n) button(n, e->value != 0);
+            unsigned int n = map_button_code(kind, e->code);
+            if (n) {
+                if ((kind == ROUTE_ABS_MOUSE || kind == ROUTE_PEN_TABLET) && axis->dirty)
+                    flush_absolute(axis, now_ns);
+                button(n, e->value != 0);
+                record_mouse_activity(now_ns);
+            }
         }
     } else if (e->type == EV_REL) {
-        if (e->code == REL_X || e->code == REL_Y)
-            XTestFakeRelativeMotionEvent(display, e->code == REL_X ? e->value : 0,
-                                        e->code == REL_Y ? e->value : 0, CurrentTime);
-        else if (e->code == REL_WHEEL || e->code == REL_HWHEEL) {
+        if (e->code == REL_X || e->code == REL_Y) {
+            ensure_focus_fresh(now_ns);
+            if (!cursor_pos_valid || (now_ns - last_ptr_sync_ns > 80000000ULL))
+                sync_pointer_to_surface(now_ns);
+            int dx = e->code == REL_X ? e->value : 0;
+            int dy = e->code == REL_Y ? e->value : 0;
+            xcb_test_fake_input(conn, XCB_MOTION_NOTIFY, 1, XCB_CURRENT_TIME, XCB_NONE,
+                                (int16_t)dx, (int16_t)dy, 0);
+            int max_sx = win_w > 0 ? win_w - 1 : 0;
+            int max_sy = win_h > 0 ? win_h - 1 : 0;
+            cursor_surf_x = clamp_int(cursor_surf_x + dx, 0, max_sx);
+            cursor_surf_y = clamp_int(cursor_surf_y + dy, 0, max_sy);
+            cursor_pos_valid = 1;
+            record_mouse_activity(now_ns);
+        } else if (e->code == REL_WHEEL || e->code == REL_HWHEEL) {
             unsigned int n = e->code == REL_WHEEL ? (e->value > 0 ? 4 : 5) : (e->value > 0 ? 7 : 6);
             for (int i = 0; i < abs(e->value) && i < 32; ++i) { button(n, 1); button(n, 0); }
+            record_mouse_activity(now_ns);
         }
         /* High-resolution wheel events accompany legacy events; avoid doubling. */
-    } else if (e->type == EV_ABS && kind == 3) {
-        if (e->code == ABS_X) { axis->x = e->value; axis->dirty = 1; }
-        if (e->code == ABS_Y) { axis->y = e->value; axis->dirty = 1; }
-    } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
-        if (kind == 3 && axis->dirty) {
-            int x = screen_axis(axis->x, axis->min_x, axis->max_x, DisplayWidth(display, 0));
-            int y = screen_axis(axis->y, axis->min_y, axis->max_y, DisplayHeight(display, 0));
-            XTestFakeMotionEvent(display, -1, x, y, CurrentTime);
-            axis->dirty = 0;
+    } else if (e->type == EV_ABS) {
+        if (kind == ROUTE_ABS_MOUSE || kind == ROUTE_PEN_TABLET) {
+            if (e->code == ABS_X) { axis->x = e->value; axis->dirty = 1; }
+            else if (e->code == ABS_Y) { axis->y = e->value; axis->dirty = 1; }
+        } else if (kind == ROUTE_TOUCHSCREEN) {
+            if (e->code == ABS_MT_SLOT) {
+                axis->slot = e->value;
+            } else if (axis->slot == 0 && e->code == ABS_MT_TRACKING_ID) {
+                if (e->value >= 0) {
+                    if (!axis->touch_down) {
+                        axis->pending_down = 1;
+                        axis->pending_up = 0;
+                    }
+                } else {
+                    if (axis->touch_down) {
+                        axis->pending_up = 1;
+                        axis->pending_down = 0;
+                    } else {
+                        axis->pending_down = 0;
+                    }
+                }
+            } else if ((e->code == ABS_MT_POSITION_X && axis->slot == 0) || e->code == ABS_X) {
+                axis->x = e->value;
+                axis->dirty = 1;
+            } else if ((e->code == ABS_MT_POSITION_Y && axis->slot == 0) || e->code == ABS_Y) {
+                axis->y = e->value;
+                axis->dirty = 1;
+            }
         }
-        XFlush(display);
+    } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+        if ((kind == ROUTE_ABS_MOUSE || kind == ROUTE_PEN_TABLET || kind == ROUTE_TOUCHSCREEN) && axis->dirty)
+            flush_absolute(axis, now_ns);
+        if (kind == ROUTE_TOUCHSCREEN) {
+            if (axis->pending_down) {
+                button(1, 1);
+                axis->touch_down = 1;
+                axis->pending_down = 0;
+                record_mouse_activity(now_ns);
+            }
+            if (axis->pending_up) {
+                button(1, 0);
+                axis->touch_down = 0;
+                axis->pending_up = 0;
+                record_mouse_activity(now_ns);
+            }
+        }
+        xcb_flush(conn);
     }
+}
+
+static uint32_t blend_argb_over(uint32_t src, uint32_t bg_px) {
+    uint32_t a = src >> 24;
+    if (a == 0) return bg_px;
+    if (a == 255) return src;
+    uint32_t inv = 255u - a;
+    uint32_t sr = (src >> 16) & 0xffu;
+    uint32_t sg = (src >> 8) & 0xffu;
+    uint32_t sb = src & 0xffu;
+    uint32_t br = (bg_px >> 16) & 0xffu;
+    uint32_t bg_g = (bg_px >> 8) & 0xffu;
+    uint32_t bb = bg_px & 0xffu;
+    uint32_t or_c = sr + (br * inv + 127u) / 255u;
+    uint32_t og_c = sg + (bg_g * inv + 127u) / 255u;
+    uint32_t ob_c = sb + (bb * inv + 127u) / 255u;
+    if (or_c > 255u) or_c = 255u;
+    if (og_c > 255u) og_c = 255u;
+    if (ob_c > 255u) ob_c = 255u;
+    return 0xff000000u | (or_c << 16) | (og_c << 8) | ob_c;
+}
+
+int gamescope_cursor_overlay(int frame_w, int frame_h, const uint32_t *bg,
+                             int *out_x, int *out_y, int *out_w, int *out_h,
+                             uint32_t *patch, int max_dim) {
+    if (!enabled || desktop_mode() || !bg || !out_x || !out_y || !out_w || !out_h || !patch ||
+        frame_w <= 0 || frame_h <= 0 || max_dim <= 0)
+        return 0;
+
+    uint64_t now_ns = monotonic_ns();
+    uint64_t last_ns = atomic_load_explicit(&last_mouse_ns, memory_order_relaxed);
+    if (!last_ns || now_ns - last_ns > 5000000000ULL)
+        return 0;
+
+    if (pthread_mutex_trylock(&mutex) != 0)
+        return 0;
+
+    int ret = 0;
+    if (!conn || xcb_connection_has_error(conn) != 0) goto out;
+
+    drain_xcb_events();
+    if (cursor_dirty) refresh_cursor_image();
+    if (focus_dirty) refresh_focus_geometry(now_ns);
+
+    if (!conn || xcb_connection_has_error(conn) != 0 ||
+        !cur_has_alpha || cur_w <= 0 || cur_h <= 0 || win_w <= 0 || win_h <= 0 || !cursor_pos_valid)
+        goto out;
+
+    double sx_ratio = (double)frame_w / (double)win_w;
+    double sy_ratio = (double)frame_h / (double)win_h;
+    double scale = sx_ratio < sy_ratio ? sx_ratio : sy_ratio;
+    if (scale <= 0.0) scale = 1.0;
+
+    double off_x = ((double)frame_w - (double)win_w * scale) * 0.5;
+    double off_y = ((double)frame_h - (double)win_h * scale) * 0.5;
+
+    int draw_x = round_int((double)cursor_surf_x * scale + off_x) - cur_xhot;
+    int draw_y = round_int((double)cursor_surf_y * scale + off_y) - cur_yhot;
+
+    int x0 = draw_x < 0 ? 0 : draw_x;
+    int y0 = draw_y < 0 ? 0 : draw_y;
+    int x1 = draw_x + cur_w;
+    int y1 = draw_y + cur_h;
+    if (x1 > frame_w) x1 = frame_w;
+    if (y1 > frame_h) y1 = frame_h;
+
+    int clip_w = x1 - x0;
+    int clip_h = y1 - y0;
+    if (clip_w > max_dim) clip_w = max_dim;
+    if (clip_h > max_dim) clip_h = max_dim;
+    if (clip_w <= 0 || clip_h <= 0) goto out;
+
+    for (int py = 0; py < clip_h; ++py) {
+        int sy = (y0 + py) - draw_y;
+        int fx_row = (y0 + py) * frame_w;
+        for (int px = 0; px < clip_w; ++px) {
+            int sx = (x0 + px) - draw_x;
+            uint32_t src = cur_pixels[sy * cur_w + sx];
+            uint32_t bg_px = bg[fx_row + (x0 + px)];
+            patch[py * clip_w + px] = blend_argb_over(src, bg_px);
+        }
+    }
+
+    *out_x = x0;
+    *out_y = y0;
+    *out_w = clip_w;
+    *out_h = clip_h;
+    ret = 1;
+
+out:
+    pthread_mutex_unlock(&mutex);
+    return ret;
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
-    unsigned char kind = fd >= 0 && fd < MAXFD ? atomic_load(&routes[fd]) : 0;
+    unsigned char kind = fd >= 0 && fd < MAXFD ? atomic_load(&routes[fd]) : ROUTE_NONE;
     if (!kind || desktop_mode()) return syscall(SYS_write, fd, buf, count);
     if (count % sizeof(struct input_event)) { errno = EINVAL; return -1; }
+
     pthread_mutex_lock(&mutex);
-    if (!open_display()) {
-        pthread_mutex_unlock(&mutex); errno = ENOTCONN; return -1;
+    if (!open_xcb()) {
+        pthread_mutex_unlock(&mutex);
+        return (ssize_t)count;
     }
+
+    drain_xcb_events();
+    uint64_t now_ns = monotonic_ns();
+    struct absolute_state saved_axis = absolute[fd];
     const struct input_event *events = buf;
-    for (size_t i = 0; i < count / sizeof(*events); ++i) event(kind, fd, &events[i]);
+    size_t nevents = count / sizeof(*events);
+    for (size_t i = 0; i < nevents; ++i)
+        event(kind, fd, &events[i], now_ns);
+
+    if (xcb_flush(conn) <= 0 || xcb_connection_has_error(conn) != 0) {
+        drop_xcb();
+        if (open_xcb()) {
+            absolute[fd] = saved_axis;
+            now_ns = monotonic_ns();
+            for (size_t i = 0; i < nevents; ++i)
+                event(kind, fd, &events[i], now_ns);
+            xcb_flush(conn);
+        }
+    }
+
     pthread_mutex_unlock(&mutex);
-    return count;
+    return (ssize_t)count;
 }
 
 int close(int fd) {
-    if (fd >= 0 && fd < MAXFD) atomic_store(&routes[fd], 0);
+    if (fd >= 0 && fd < MAXFD) atomic_store(&routes[fd], ROUTE_NONE);
     return syscall(SYS_close, fd);
 }
