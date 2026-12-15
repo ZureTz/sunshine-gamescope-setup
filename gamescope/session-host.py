@@ -174,13 +174,47 @@ def focus_direct_game(appid):
     screen.root.change_property(d.intern_atom('GAMESCOPECTRL_BASELAYER_APPID'), Xatom.CARDINAL, 32, [appid, 769])
     d.flush()
 
+def steam_client_env(mode, direct=False):
+    # Gamescope runs without --steam, so external STEAM_OVERLAY compositing and
+    # GAMESCOPE_FOCUSED_APP screenshot coordination are inactive. Hide Gamescope
+    # session markers from Steam so Plat_IsGamescope() is false and Steam uses its
+    # standard in-process Vulkan/GL swapchain overlay (gameoverlayui) and screenshots.
+    env = os.environ.copy()
+    env['SUNSHINE_GAMESCOPE'] = '1'
+    env['SUNSHINE_GAMESCOPE_MODE'] = mode
+    env['SDL_VIDEODRIVER'] = 'x11'
+    env['QT_QPA_PLATFORM'] = 'xcb'
+    for key in (
+        'GAMESCOPE_WAYLAND_DISPLAY',
+        'GAMESCOPE_LIMITER_FILE',
+        'WAYLAND_DISPLAY',
+        'MANGOHUD_CONFIG',
+        'MANGOHUD_CONFIGFILE',
+        'ENABLE_GAMESCOPE_WSI',
+        'LD_PRELOAD',
+    ):
+        env.pop(key, None)
+    for key in list(env):
+        if key.startswith('STEAM_GAMESCOPE_') or key.startswith('STEAM_GAME_DISPLAY_'):
+            env.pop(key, None)
+    desktop = base_env.get('XDG_CURRENT_DESKTOP')
+    if desktop and desktop != 'gamescope':
+        env['XDG_CURRENT_DESKTOP'] = desktop
+    elif env.get('XDG_CURRENT_DESKTOP') == 'gamescope':
+        env.pop('XDG_CURRENT_DESKTOP', None)
+    env['DISABLE_GAMESCOPE_WSI'] = '1'
+    if direct:
+        for key in ('SteamTenfoot', 'SteamDeck', 'STEAM_GAMEPADUI'):
+            env.pop(key, None)
+    return env
+
 def start_steam(appid=None):
     global steam_child, steam_mode, restore_desktop
     mode = 'direct' if appid is not None else 'bigpicture'
     processes = steam_processes()
     if processes and all(inside for _, inside in processes) and steam_mode == mode:
         if appid is None:
-            subprocess.Popen(['/usr/bin/steam', 'steam://open/bigpicture'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(['/usr/bin/steam', 'steam://open/bigpicture'], env=steam_client_env(mode), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return 'Steam is already running in Gamescope.'
         active = running_game_appids()
         if active == {appid}:
@@ -188,24 +222,13 @@ def start_steam(appid=None):
         if active:
             raise RuntimeError('A Steam game is running. Exit it before launching another game.')
         focus_direct_game(appid)
-        subprocess.Popen(['/usr/bin/steam', '-silent', '-applaunch', str(appid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(['/usr/bin/steam', '-silent', '-applaunch', str(appid)], env=steam_client_env(mode, direct=True), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return f'Steam requested game {appid} directly, without Big Picture.'
     restore_desktop |= any(not inside for _, inside in processes) or desktop_unit_active()
     shutdown_steam()
     steam_mode = None
-    env = os.environ.copy()
-    env['SUNSHINE_GAMESCOPE'] = '1'
-    env['SUNSHINE_GAMESCOPE_MODE'] = mode
-    env['SDL_VIDEODRIVER'] = 'x11'
-    env['QT_QPA_PLATFORM'] = 'xcb'
-    env.pop('MANGOHUD_CONFIG', None)
-    env.pop('MANGOHUD_CONFIGFILE', None)
-    env['DISABLE_GAMESCOPE_WSI'] = '1'
-    env.pop('ENABLE_GAMESCOPE_WSI', None)
-    env.pop('LD_PRELOAD', None)
+    env = steam_client_env(mode, direct=(appid is not None))
     if appid is not None:
-        for key in ('SteamTenfoot', 'SteamDeck', 'STEAM_GAMEPADUI'):
-            env.pop(key, None)
         focus_direct_game(appid)
         arguments = ['-silent', '-applaunch', str(appid)]
     else:

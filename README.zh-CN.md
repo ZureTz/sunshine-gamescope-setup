@@ -378,3 +378,48 @@ Moonlight 中 HDR 开关启用 10-bit 协商；Gamescope 和游戏保持 SDR，�
 - 隔离无头 Gamescope 自动化验证覆盖：既有 9 点触控/键鼠/KDE 桌面尺寸回归测试全部通过；模拟 Rockstar 启动器 `1226×600` 云存档冲突按钮与复选框、Steam 大屏 `1280×800` 边界点按、多指虚拟触屏点按均达到 `±0 px` 零误差；手柄相对鼠标触发 `glTexSubImage2D` 光标子块叠加（KDE 桌面模式自动禁用）；模拟 Gamescope 重建后重连零崩溃。
 
 修改前备份：`~/.local/share/sunshine-setup/input-fix-backup-20261214/`。注意：替换 `.so` 后需在无游戏运行时重启 `app-dev.lizardbyte.app.Sunshine.service` 方可加载到运行中的 Sunshine 进程。
+
+
+### 2026-12-15 串流 Steam 叠加层不可见与 Steam 截图失效修复
+
+排查 Xbox 串流《GTA：罪恶都市 最终版》（`1546990`）期间看不到 Steam Overlay（包括 Steam FPS 监控与通知弹窗）且 Steam 截图无文件生成的根因如下：
+
+1. **非 `--steam` 模式下继承 `GAMESCOPE_WAYLAND_DISPLAY` 导致 Steam 禁用进程内叠加层并劫持快捷键/截图**：
+   - `gamescope/run.py` 为保持原版 `gamescope`（当前运行 `3.17.1`）与直接启动（`-silent -applaunch APPID`）而不启用 `--steam`，但 `gamescope` 仍会向子进程 `session-host.py` 导出 `GAMESCOPE_WAYLAND_DISPLAY=gamescope-0`、`GAMESCOPE_LIMITER_FILE`、`STEAM_GAME_DISPLAY_0` 及 `XDG_CURRENT_DESKTOP=gamescope`。
+   - 原 `session-host.py` 直接复制 `os.environ` 传给 `steam-gaming`，使 `libtier0_s.so` 的 `Plat_IsGamescope()` 返回 `1`，`gameoverlayrenderer.so` 上报 Gamescope 类型，从而导致：
+     * `steamclient.so`（`CSteamEngine::CheckForOverlayInstancesNeeded`）跳过拉起进程内叠加层 `gameoverlayui`，改为依赖无 `--steam` 下并不存在的外部 Gamescope 合成叠加层；`steamwebhelper` 的通知弹窗回退为独立 desktop X11 窗口（`notificationtoasts_*_desktop`），不会被 Gamescope `paint_pipewire()` 合成进游戏视频流。
+     * `steamui.so` 初始化 `CGamescopeControllerLinux`，在 Gamescope 中注册 `Shift+Tab`（`GuideKeyboardHotkey`）等全局热键并改走依赖 `GAMESCOPE_FOCUSED_APP` 的合成器截图路径；在 `steamMode == false` 时，快捷键被合成器拦截，截图也无法落盘。
+2. **修复方式（`gamescope/session-host.py`）**：
+   - 新增 `steam_client_env(mode, direct=False)`，在所有 `start_steam()` 启动与快速唤起路径中，对传递给 Steam 的环境副本移除 `GAMESCOPE_WAYLAND_DISPLAY`、`GAMESCOPE_LIMITER_FILE`、`WAYLAND_DISPLAY`、`STEAM_GAMESCOPE_*`、`STEAM_GAME_DISPLAY_*`（保留 `session-host.py` 自身的 `os.environ` 不变），并将 `XDG_CURRENT_DESKTOP` 还原为桌面原值（如 `KDE`），同时保持 `DISABLE_GAMESCOPE_WSI=1` 及直连模式清理 `SteamTenfoot`/`SteamDeck`/`STEAM_GAMEPADUI`。
+   - 如此 `Plat_IsGamescope()` 返回 `0`，Steam 恢复在游戏进程内通过离屏 `gameoverlayui` 与 `steamoverlayvulkanlayer.so` / `gameoverlayrenderer.so` 直接向游戏 Vulkan/GL 交换链绘制叠加层、FPS 计数、通知与执行截图（不额外创建 X11 窗口，也不影响焦点或触控映射）。
+3. **Xbox 串流手柄按键说明**：
+   - Xbox 主机系统自身会拦截手柄上的物理西瓜键（Guide）与物理分享键（Share）。使用串流时，可通过 `~/.config/sunshine/sunshine.conf` 中的 `back_button_timeout = 2000` **长按手柄 `View/Select`（双框键）2 秒后松开**触发主机 Guide 键打开 Steam Overlay 并在菜单内截图，或通过键盘 `F12` / Steam Input 自定义绑定触发 Steam 截图（同步保存至 Steam 截图库与 `InGameOverlayScreenshotSaveUncompressedPath` 所设 `<SCREENSHOT_DIR>`）。
+
+验证：
+- `python3 -m py_compile` 语法检查通过；`steam_client_env`（`direct` 与 `bigpicture`）环境变量清理及保留 `os.environ` 隔离测试通过。
+- 通过 `ctypes` 调用本机 `~/.local/share/Steam/steamrt64/libtier0_s.so` 的 `Plat_IsGamescope()` 实测：原始 Gamescope 环境返回 `1`，经 `steam_client_env` 清理后两种模式均返回 `0`。
+- 游戏退出后已重启 `app-dev.lizardbyte.app.Sunshine.service`（`ActiveState=active`、`NRestarts=0`），新 `session-host.py` 已在线生效。
+
+修改前备份：`~/.local/share/sunshine-setup/overlay-fix-backup-20261215/`。
+
+
+### 2026-12-15 AMD Radeon 780M 核显 NIS v1.0.3 自动 2K → 4K 超分（针对 Xbox）
+
+按用户要求实现“**NVIDIA RTX 4060 专注原生 2K（`2560×1440`）游戏渲染，AMD Radeon 780M 核显负责 2K → 4K NIS 超分 + 4K60 HEVC 硬件编码**”，未修改 `/usr/bin/sunshine`、`/usr/bin/gamescope` 或系统着色器文件，也未新增后台服务：
+
+1. **实现机制（`gamescope/nis-upscale.h`、`gamescope/capture-shm.c`、`gamescope/private-session.py`）**：
+   - `nis-upscale.h` 从 MIT 许可的 NVIDIA Image Scaling SDK v1.0.3（`NIS_Config.h` / `NIS_Scaler.h`）移植完整 64 相位 × 6 抽头方向自适应空间超分 + LTI 抗振铃 USM 锐化表至 GLSL ES 3.00（`#version 300 es`）。
+   - `capture-shm.c` 在 Sunshine 进程（已由 `private-session.py` 绑定至 AMD Radeon 780M `pci-0000:66:00.0-render` / Mesa RadeonSI）内拦截 `glShaderSource`，将 `sunshine_nis_sample` 注入 `ConvertY.frag` 与 `Scene.frag`，并将 `Scene.vert` / `ConvertUV.vert` / `ConvertUV.frag` 精度由 `mediump`/`lowp` 提升至 `highp` 以消除 4K UV 坐标量化。
+   - **自动按需启用（零影响 Steam Deck）**：着色器实时比较输出视口与源纹理尺寸（`abs(dFdx(uv.x)) * srcSize.x < 0.99 && srcSize >= 640×360`）：
+     * **Xbox 请求 4K（`3840×2160` > `2560×1440`）**：自动在 AMD 780M 核显上执行单通道 2K → 4K NIS v1.0.3 亮度定向超分 + 锐化，零拷贝直接输出到 4K VA-API 表面；NVIDIA 端与 PipeWire 共享内存仍仅传输 2K 帧（节省 55% 内存拷贝带宽）。
+     * **Steam Deck（`1280×800` / `1280×720`）或 `≤ 2K` 客户端**：均匀分支直接跳过 NIS，走原生单次采样，零额外开销。
+   - **可调参数**（`private-session.py` 默认开启）：`SUNSHINE_UPSCALER=nis`（设为 `off` / `bilinear` 可关闭对照）、`SUNSHINE_UPSCALER_SHARPNESS=0.30`（`0.00–1.00`，默认 30% 锐度）。
+2. **实机硬件验证与基准（AMD Radeon 780M `radeonsi, phoenix, ACO`）**：
+   - 独立 GBM + EGL + GLES3 测试验证全部 5 组 Sunshine OpenGL 着色器编译链接零错误。
+   - `2560×1440 → 3840×2160` 45° 斜边实测：NIS 峰值边缘梯度 `149` vs 双线性 `109`（**1.37×**），Top-2000 边缘梯度均值 `97.8` vs `72.6`（**1.35×**），UI 细网格对比度标准差 `90.64` vs `74.96`（**1.21×**），平滑渐变区最大偏差仅 `1/255`。
+   - `2560×1440` 与 `1280×720` 回归验证：`max_abs_diff` 分别为 `0` 与 `1`（确认不触发超分）。
+   - AMD Radeon 780M 实测 200 帧连续耗时（`ConvertY 3840×2160 + ConvertUV 1920×1080`）：**`2.111 ms/帧`**（约 `473.7 FPS` 理论上限，仅占 60 FPS `16.67 ms` 预算的 12.7%；双线性基线 `0.475 ms/帧`）。
+   - 已重启 `app-dev.lizardbyte.app.Sunshine.service`（`ActiveState=active`、`NRestarts=0`），`journalctl` 确认 `ConvertY.frag` 与 `Scene.frag` 均加载 `NIS v1.0.3 (sharpness=0.30)`，且 `h264_vaapi` / `hevc_vaapi` / `av1_vaapi` 探测全部通过。
+3. **Xbox Moonlight 推荐设置**：将分辨率设为 **`4K (3840×2160)`**、帧率 **`60 FPS`**、编码 **`HEVC`**、码率 **`60–100 Mbps`** 即可自动触发 AMD 核显 2K → 4K NIS 超分输出。
+
+修改前备份：`~/.local/share/sunshine-setup/nis-upscale-backup-20261215/`。

@@ -38,6 +38,8 @@ try:
         GAMESCOPE_INPUT_REDIRECT='1',
         GAMESCOPE_INPUT_GEOMETRY='1',
         SUNSHINE_PIPEWIRE_FORCE_SHM='1',
+        SUNSHINE_UPSCALER=env.get('SUNSHINE_UPSCALER', 'nis'),
+        SUNSHINE_UPSCALER_SHARPNESS=env.get('SUNSHINE_UPSCALER_SHARPNESS', '0.30'),
         LD_PRELOAD=str(root / 'input-route.so') + ':' + str(root / 'capture-shm.so'),
         GAMESCOPE_CAPTURE_MODE=str(runtime / 'capture-mode'),
         GAMESCOPE_DESKTOP_WAYLAND=desktop_env['WAYLAND_DISPLAY'],
