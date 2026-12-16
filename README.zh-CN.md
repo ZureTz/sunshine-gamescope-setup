@@ -423,3 +423,38 @@ Moonlight 中 HDR 开关启用 10-bit 协商；Gamescope 和游戏保持 SDR，�
 3. **Xbox Moonlight 推荐设置**：将分辨率设为 **`4K (3840×2160)`**、帧率 **`60 FPS`**、编码 **`HEVC`**、码率 **`60–100 Mbps`** 即可自动触发 AMD 核显 2K → 4K NIS 超分输出。
 
 修改前备份：`~/.local/share/sunshine-setup/nis-upscale-backup-20261215/`。
+
+
+### 2026-12-16 修复 Xbox 4K60 高码率串流偶发画面定格（音频正常）
+
+排查 2026-12-16 凌晨 Xbox 串流《女神异闻录 5 皇家版》（`1687950`）期间偶发画面完全卡住但音频持续正常播放、重连即恢复的根因如下：
+
+1. **VA-API 默认 1 秒 VBV 缓冲导致超大帧跳过 FEC 保护**：
+   - `~/.config/sunshine/sunshine.conf` 原未启用 `vaapi_strict_rc_buffer`，Mesa VA-API 使用标准 VBV 缓冲，在 `150–200 Mbps`（纯视频 `119–159 Mbps`）与高反差切屏瞬间偶发输出需 `5–12` 个 FEC 块的超大单帧。
+   - Sunshine FEC 上限为 4 块，超过后触发 `Warning: Skipping FEC for abnormally large encoded frame`，以无纠错冗余突发发出上千 UDP 包；Xbox UWP Moonlight 收到残缺或冲爆解码缓冲的无 FEC HEVC 帧时，视频硬件解码线程死锁在最后一帧，而独立 Opus 音频流与主机端游戏渲染仍正常运行。
+2. **修复措施**：
+   - 在 `~/.config/sunshine/sunshine.conf` 中新增 `vaapi_strict_rc_buffer = enabled`，强制单帧 VBV 缓冲（`bitrate / fps`）限制单帧体积、消除跳过 FEC 的超大帧。
+   - Xbox Moonlight 客户端 4K60 HEVC 码率建议设在 **`80–100 Mbps`**（如需纯视频流接近 100 Mbps 可设 `100–120 Mbps`，避免 `150–200 Mbps` 冲爆 Xbox UWP 解码缓冲）。
+
+验证：
+- 修改前备份：`~/.local/share/sunshine-setup/vaapi-vbv-backup-20261216/sunshine.conf`。
+- 在无游戏运行时（`game_running: false`）重启 `app-dev.lizardbyte.app.Sunshine.service`（`ActiveState=active`、`SubState=running`、`NRestarts=0`），`journalctl` 确认 `config: 'vaapi_strict_rc_buffer' = enabled`，`h264_vaapi` 与 `hevc_vaapi` 均显示 `[VAAPI] Using CBR rate control with single frame VBV size`，NIS 超分（`ConvertY.frag` / `Scene.frag`）及全部 VA-API 编码器探测正常。
+
+
+### 2026-12-16 为串流 Xbox 手柄新增 `View + RB → F12` Steam 截图快捷键
+
+为解决 Xbox/Moonlight 串流期间无法直接按主机键盘 `F12`、且 Xbox 系统会拦截手柄物理 `Share` 键的问题，在 `gamescope/input-route.c`（`input-route.so`）中新增面向 `libvirtualhid` 虚拟 Xbox `UHID` 手柄（`vendor 0x045e`，基于 `<linux/uhid.h>` 与 `libvirtualhid` / `hid-microsoft` 报告布局）的截图组合键状态机：
+
+1. **快捷键与防误触机制（`View + RB → F12`）**：
+   - 同时按下 **`View（双框键）+ RB（右肩键）`**（或先按 `View` 并在 `300 ms` 内按下 `RB`，或 `RB` 先于 `View` `≤ 70 ms` 按下）：通过 `xcb_test_fake_input` 向当前 Gamescope Xwayland 注入 `KEY_F12`（X11 keycode `96`）按下与松开，触发游戏内 Steam 截图；同时对该次按压全程屏蔽送入游戏的 `View`（`data[15] bit 2`）与 `RB`（`data[14] bit 7`）信号直至各自完全松开，避免误打开地图或误触奔跑/攻击。
+   - **常规按键兼容性**：
+     * 单纯短按 `View`（`< 300 ms` 未配合 `RB`）：松开瞬间立即合成按下并由 `CLOCK_MONOTONIC` 定时器在 `45 ms` 后释放，保证游戏稳定识别短按菜单/地图。
+     * 长按 `View`（`≥ 300 ms`）：定时自动放行 `View` 给游戏（同时兼容 Sunshine `back_button_timeout = 2000` 长按呼出 Guide 菜单）。
+     * 先长按 `RB > 70 ms`（如奔跑中）再按 `View`：立即透传 `View`，不触发截图。
+   - **作用域与开关**：仅在 headless Gamescope 会话生效（KDE 桌面模式自动透传并释放状态）；可通过环境变量 `SUNSHINE_SCREENSHOT_CHORD=off`（或 `0`/`false`/`none`）关闭。
+
+验证：
+- 修改前备份：`~/.local/share/sunshine-setup/screenshot-chord-backup-20261216/`。
+- `gamescope/build-input-route.sh` 以 `-O2 -Wall -Wextra -Werror` 零警告通过，已原子替换 `gamescope/input-route.so`。
+- 独立无头 Gamescope 自动化验证通过：`View→RB`、同时 `View+RB`、先松开 `View` 三组测试均精确产生 `1/1` 次 `F12` 且对 UHID `View/RB` 泄漏均为 `0`；短按 `View` `80 ms` 合成释放脉宽 `45.0 ms`；按住 `RB 150 ms` 后按 `View` 与长按 `View 360 ms`（`300.1 ms` 透传）均零误触并正常透传；`libvirtualhid Keyboard` `KEY_A` 回归测试通过（`1/1`）。
+- 已在无游戏运行（`game_running: false`）下重启 `app-dev.lizardbyte.app.Sunshine.service`（`ActiveState=active`、`SubState=running`、`NRestarts=0`），`journalctl` 确认 `[sunshine-input] Capture source routing ready: Gamescope` 等全部勾子已加载，新版 `input-route.so` 已在线生效。
