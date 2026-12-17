@@ -49,7 +49,7 @@ try:
     # Resolve the stable AMD PCI path each start; DRM render-node numbers may change.
     adapter = Path('/dev/dri/by-path/pci-0000:66:00.0-render').resolve(strict=True)
     sun = subprocess.Popen(
-        ['/usr/bin/setpriv', '--no-new-privs', '/usr/bin/sunshine', 'adapter_name=' + str(adapter)],
+        ['/usr/bin/nice', '-n', '-11', '/usr/bin/setpriv', '--no-new-privs', '/usr/bin/sunshine', 'adapter_name=' + str(adapter)],
         env=env, stdout=subprocess.PIPE, text=True, errors='replace', bufsize=1,
     )
     children.append(sun)

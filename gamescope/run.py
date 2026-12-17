@@ -2,7 +2,7 @@
 """Supervise Gamescope and Sunshine as one existing user service."""
 import json, os, re, select, signal, socket, subprocess, time
 from pathlib import Path
-from stream_fps import DEFAULT_FPS, normalize_fps, write_stream_mangohud_conf
+from stream_fps import DEFAULT_FPS, normalize_fps, normalize_fps_limit, write_stream_mangohud_conf
 
 ROOT = Path(__file__).parent
 RUNTIME = Path(os.environ['XDG_RUNTIME_DIR']) / 'sunshine-gamescope'
@@ -61,9 +61,10 @@ def start_gamescope_stack(base_env, fps, append_log=False):
                 log.flush()
             gs = subprocess.Popen(
                 [
+                    '/usr/bin/nice', '-n', '-11',
                     '/usr/bin/gamescope', '--backend', 'headless', '--prefer-vk-device', '10de:28e0',
                     '-W', '2560', '-H', '1440', '-w', '2560', '-h', '1440',
-                    '-r', str(fps), '--framerate-limit', str(fps),
+                    '-r', str(fps),
                     '--', '/usr/bin/python3', str(ROOT / 'session-host.py'),
                 ],
                 env=gs_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
@@ -179,7 +180,8 @@ def main():
                         if target_fps is None:
                             reply = {'ok': False, 'message': 'Invalid FPS value; must be between 24 and 240.'}
                         else:
-                            write_stream_mangohud_conf(target_fps)
+                            limit_fps = normalize_fps_limit(req.get('fps_limit')) or normalize_fps_limit(target_fps)
+                            write_stream_mangohud_conf(limit_fps)
                             if target_fps == current_fps:
                                 reply = {
                                     'ok': True,
@@ -193,9 +195,9 @@ def main():
                                     reply = {
                                         'ok': True,
                                         'fps': current_fps,
-                                        'limit_fps': target_fps,
+                                        'limit_fps': limit_fps,
                                         'restarted': False,
-                                        'message': f'Game running; kept Gamescope at {current_fps} Hz and updated MangoHud cap to {target_fps} FPS.',
+                                        'message': f'Game running; kept Gamescope at {current_fps} Hz and updated MangoHud cap to {limit_fps} FPS.',
                                     }
                                 else:
                                     saved_restore = json.loads(prep['message']).get('restore_desktop', False)

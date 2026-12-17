@@ -51,7 +51,11 @@ enum route_kind {
 
 #define VIEW_HOLD_FLUSH_NS 300000000ULL
 #define VIEW_TAP_HOLD_NS 45000000ULL
-#define RB_EARLY_SLOP_NS 70000000ULL
+#define RB_EARLY_SLOP_NS 180000000ULL
+#define SYNTH_GUIDE_MIN_VIEW_NS 400000000ULL
+#define SYNTH_GUIDE_WINDOW_NS 150000000ULL
+#define SYNTH_GUIDE_HOLD_NS 100000000ULL
+#define GUIDE_STICK_DEADZONE 4096
 
 static _Atomic unsigned char routes[MAXFD];
 static int enabled;
@@ -104,14 +108,19 @@ struct xbox_chord_state {
     int active;
     int phys_view;
     int phys_rb;
+    int phys_guide;
     int view_pending;
     int chord_active;
     int suppress_view;
     int suppress_rb;
+    int suppress_guide;
     int f12_down;
     uint64_t rb_down_ns;
+    uint64_t view_down_ns;
+    uint64_t last_long_view_up_ns;
     uint64_t view_flush_due_ns;
     uint64_t tap_rel_due_ns;
+    uint64_t synth_guide_due_ns;
     int has_last_ev;
     struct uhid_event last_ev;
 };
@@ -610,13 +619,18 @@ static void reset_xbox_slot_locked(struct xbox_chord_state *s, int deactivate) {
     }
     s->phys_view = 0;
     s->phys_rb = 0;
+    s->phys_guide = 0;
     s->view_pending = 0;
     s->chord_active = 0;
     s->suppress_view = 0;
     s->suppress_rb = 0;
+    s->suppress_guide = 0;
     s->rb_down_ns = 0;
+    s->view_down_ns = 0;
+    s->last_long_view_up_ns = 0;
     s->view_flush_due_ns = 0;
     s->tap_rel_due_ns = 0;
+    s->synth_guide_due_ns = 0;
     s->has_last_ev = 0;
     if (deactivate) {
         s->active = 0;
@@ -652,6 +666,35 @@ static struct xbox_chord_state *alloc_xbox_slot_locked(int fd) {
     return s;
 }
 
+static void set_clean_xbox_report(struct uhid_event *ev, uint8_t b15_flags) {
+    ev->type = UHID_INPUT2;
+    uint16_t sz = ev->u.input2.size;
+    if (sz < 16 || sz > 17) {
+        sz = 17;
+        ev->u.input2.size = 17;
+    }
+    ev->u.input2.data[0] = XBOX_REP_ID;
+    for (int off = 1; off <= 7; off += 2) {
+        ev->u.input2.data[off] = 0x00u;
+        ev->u.input2.data[off + 1] = 0x80u;
+    }
+    memset(&ev->u.input2.data[9], 0, 6);
+    ev->u.input2.data[15] = b15_flags;
+    if (sz >= 17) ev->u.input2.data[16] = 0x00u;
+}
+
+static void clamp_guide_stick_drift(struct uhid_event *ev) {
+    for (int off = 1; off <= 7; off += 2) {
+        uint16_t v = (uint16_t)ev->u.input2.data[off] |
+                     ((uint16_t)ev->u.input2.data[off + 1] << 8);
+        int diff = (int)v - 0x8000;
+        if (diff >= -GUIDE_STICK_DEADZONE && diff <= GUIDE_STICK_DEADZONE) {
+            ev->u.input2.data[off] = 0x00u;
+            ev->u.input2.data[off + 1] = 0x80u;
+        }
+    }
+}
+
 static void *chord_timer_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&mutex);
@@ -662,11 +705,25 @@ static void *chord_timer_main(void *arg) {
             struct xbox_chord_state *s = &xbox_slots[i];
             if (!s->active || s->fd < 0) continue;
             if (atomic_load(&routes[s->fd]) != ROUTE_UHID_XBOX) continue;
+            if (s->synth_guide_due_ns) {
+                if (now_ns >= s->synth_guide_due_ns) {
+                    s->synth_guide_due_ns = 0;
+                    if (s->has_last_ev && !desktop_mode()) {
+                        struct uhid_event rel_ev = s->last_ev;
+                        set_clean_xbox_report(&rel_ev, 0x00u);
+                        ssize_t wr = syscall(SYS_write, s->fd, &rel_ev, sizeof(rel_ev));
+                        (void)wr;
+                    }
+                } else if (!next_due || s->synth_guide_due_ns < next_due) {
+                    next_due = s->synth_guide_due_ns;
+                }
+            }
             if (s->view_pending && s->view_flush_due_ns) {
                 if (now_ns >= s->view_flush_due_ns) {
                     s->view_pending = 0;
                     s->view_flush_due_ns = 0;
-                    if (s->has_last_ev && s->phys_view && !s->suppress_view && !desktop_mode()) {
+                    if (!s->synth_guide_due_ns && s->has_last_ev && s->phys_view &&
+                        !s->suppress_view && !desktop_mode()) {
                         s->last_ev.u.input2.data[15] |= XBOX_B15_VIEW;
                         ssize_t wr = syscall(SYS_write, s->fd, &s->last_ev, sizeof(s->last_ev));
                         (void)wr;
@@ -678,7 +735,7 @@ static void *chord_timer_main(void *arg) {
             if (s->tap_rel_due_ns) {
                 if (now_ns >= s->tap_rel_due_ns) {
                     s->tap_rel_due_ns = 0;
-                    if (s->has_last_ev && !s->phys_view && !desktop_mode()) {
+                    if (!s->synth_guide_due_ns && s->has_last_ev && !s->phys_view && !desktop_mode()) {
                         s->last_ev.u.input2.data[15] &= (uint8_t)~XBOX_B15_VIEW;
                         ssize_t wr = syscall(SYS_write, s->fd, &s->last_ev, sizeof(s->last_ev));
                         (void)wr;
@@ -723,19 +780,73 @@ static void process_xbox_input(struct xbox_chord_state *s, struct uhid_event *ev
     uint8_t raw_b15 = ev->u.input2.data[15];
     int raw_view = (raw_b15 & XBOX_B15_VIEW) != 0;
     int raw_rb = (raw_b14 & XBOX_B14_RB) != 0;
+    int raw_guide = (raw_b15 & XBOX_B15_GUIDE) != 0;
 
     int prev_view = s->phys_view;
     int prev_rb = s->phys_rb;
+    int prev_guide = s->phys_guide;
     int view_rising = raw_view && !prev_view;
     int view_falling = !raw_view && prev_view;
     int rb_rising = raw_rb && !prev_rb;
+    int guide_rising = raw_guide && !prev_guide;
 
     s->phys_view = raw_view;
     s->phys_rb = raw_rb;
+    s->phys_guide = raw_guide;
     if (rb_rising) s->rb_down_ns = now_ns;
+    if (view_rising) {
+        s->view_down_ns = now_ns;
+        s->last_long_view_up_ns = 0;
+    } else if (view_falling) {
+        if (!s->chord_active && !s->suppress_view && s->view_down_ns != 0 &&
+            (now_ns - s->view_down_ns >= SYNTH_GUIDE_MIN_VIEW_NS)) {
+            s->last_long_view_up_ns = now_ns;
+        } else {
+            s->last_long_view_up_ns = 0;
+        }
+        s->view_down_ns = 0;
+    }
 
     if (!raw_view) s->suppress_view = 0;
     if (!raw_rb) s->suppress_rb = 0;
+    if (!raw_guide) s->suppress_guide = 0;
+
+    if (s->synth_guide_due_ns != 0) {
+        s->last_ev = *ev;
+        s->last_ev.u.input2.data[15] &= (uint8_t)~(XBOX_B15_VIEW | XBOX_B15_GUIDE);
+        s->has_last_ev = 1;
+        if (now_ns < s->synth_guide_due_ns) {
+            set_clean_xbox_report(ev, XBOX_B15_GUIDE);
+            return;
+        }
+        s->synth_guide_due_ns = 0;
+        set_clean_xbox_report(ev, 0x00u);
+        return;
+    }
+
+    if (guide_rising && !s->chord_active && !s->suppress_rb &&
+        s->last_long_view_up_ns != 0 &&
+        (now_ns - s->last_long_view_up_ns <= SYNTH_GUIDE_WINDOW_NS)) {
+        s->last_long_view_up_ns = 0;
+        s->view_pending = 0;
+        s->view_flush_due_ns = 0;
+        s->tap_rel_due_ns = 0;
+        s->last_ev = *ev;
+        s->last_ev.u.input2.data[15] &= (uint8_t)~(XBOX_B15_VIEW | XBOX_B15_GUIDE);
+        s->has_last_ev = 1;
+
+        struct uhid_event pre_ev = *ev;
+        set_clean_xbox_report(&pre_ev, 0x00u);
+        ssize_t wr = syscall(SYS_write, s->fd, &pre_ev, sizeof(pre_ev));
+        (void)wr;
+
+        s->synth_guide_due_ns = now_ns + SYNTH_GUIDE_HOLD_NS;
+        s->suppress_guide = 1;
+        if (chord_cond_init) pthread_cond_signal(&chord_cond);
+        fprintf(stderr, "[gamescope-input] Long-press View -> clean Steam Guide pulse\n");
+        set_clean_xbox_report(ev, XBOX_B15_GUIDE);
+        return;
+    }
 
     int trigger_chord = 0;
     if (!s->chord_active && raw_view && raw_rb && !s->suppress_view && !s->suppress_rb) {
@@ -758,6 +869,8 @@ static void process_xbox_input(struct xbox_chord_state *s, struct uhid_event *ev
         s->view_pending = 0;
         s->view_flush_due_ns = 0;
         s->tap_rel_due_ns = 0;
+        s->view_down_ns = 0;
+        s->last_long_view_up_ns = 0;
         s->chord_active = 1;
         s->suppress_view = 1;
         s->suppress_rb = 1;
@@ -792,6 +905,10 @@ static void process_xbox_input(struct xbox_chord_state *s, struct uhid_event *ev
         }
     }
 
+    if (guide_rising && (s->chord_active || s->suppress_rb)) {
+        s->suppress_guide = 1;
+    }
+
     uint8_t out_b14 = raw_b14;
     uint8_t out_b15 = raw_b15;
     if (s->suppress_rb) out_b14 &= (uint8_t)~XBOX_B14_RB;
@@ -800,8 +917,10 @@ static void process_xbox_input(struct xbox_chord_state *s, struct uhid_event *ev
     } else if (s->view_pending || s->suppress_view) {
         out_b15 &= (uint8_t)~XBOX_B15_VIEW;
     }
+    if (s->suppress_guide) out_b15 &= (uint8_t)~XBOX_B15_GUIDE;
     ev->u.input2.data[14] = out_b14;
     ev->u.input2.data[15] = out_b15;
+    if ((out_b15 & XBOX_B15_GUIDE) != 0) clamp_guide_stick_drift(ev);
     s->last_ev = *ev;
     s->has_last_ev = 1;
 }
@@ -1059,21 +1178,38 @@ out:
 
 ssize_t write(int fd, const void *buf, size_t count) {
     unsigned char kind = fd >= 0 && fd < MAXFD ? atomic_load(&routes[fd]) : ROUTE_NONE;
-    if (enabled && screenshot_chord_enabled && kind == ROUTE_NONE && buf && count == sizeof(struct uhid_event)) {
+    if (enabled && screenshot_chord_enabled &&
+        (kind == ROUTE_NONE || kind == ROUTE_UHID_XBOX) &&
+        buf && count == sizeof(struct uhid_event)) {
         const struct uhid_event *uev = buf;
-        if (uev->type == UHID_CREATE2 && uev->u.create2.vendor == 0x045e) {
+        if (uev->type == UHID_CREATE2 && (uev->u.create2.vendor & 0xffffu) == 0x045eu) {
             pthread_mutex_lock(&mutex);
             alloc_xbox_slot_locked(fd);
             ensure_chord_thread_locked();
             atomic_store(&routes[fd], ROUTE_UHID_XBOX);
-            fprintf(stderr, "[gamescope-input] Gamepad screenshot chord (View+RB -> F12) active on %.64s\n",
-                    (const char *)uev->u.create2.name);
+            fprintf(stderr,
+                    "[gamescope-input] Gamepad screenshot/Guide helper active on %.64s (vendor=0x%08x product=0x%08x)\n",
+                    (const char *)uev->u.create2.name,
+                    (unsigned)uev->u.create2.vendor,
+                    (unsigned)uev->u.create2.product);
             pthread_mutex_unlock(&mutex);
             return syscall(SYS_write, fd, buf, count);
         }
     }
     if (kind == ROUTE_UHID_XBOX) {
-        if (!screenshot_chord_enabled || desktop_mode() || !buf || count != sizeof(struct uhid_event)) {
+        const struct uhid_event *in_ev = buf;
+        if (in_ev && count == sizeof(struct uhid_event) && in_ev->type == UHID_DESTROY) {
+            atomic_store(&routes[fd], ROUTE_NONE);
+            pthread_mutex_lock(&mutex);
+            struct xbox_chord_state *s = find_xbox_slot_locked(fd);
+            if (s) {
+                reset_xbox_slot_locked(s, 1);
+                if (chord_cond_init) pthread_cond_signal(&chord_cond);
+            }
+            pthread_mutex_unlock(&mutex);
+            return syscall(SYS_write, fd, buf, count);
+        }
+        if (!screenshot_chord_enabled || desktop_mode() || !in_ev || count != sizeof(struct uhid_event)) {
             if (desktop_mode()) {
                 pthread_mutex_lock(&mutex);
                 struct xbox_chord_state *s = find_xbox_slot_locked(fd);
@@ -1082,7 +1218,6 @@ ssize_t write(int fd, const void *buf, size_t count) {
             }
             return syscall(SYS_write, fd, buf, count);
         }
-        const struct uhid_event *in_ev = buf;
         if (in_ev->type != UHID_INPUT2 || in_ev->u.input2.size < 16 ||
             in_ev->u.input2.size > 17 || in_ev->u.input2.data[0] != XBOX_REP_ID) {
             return syscall(SYS_write, fd, buf, count);

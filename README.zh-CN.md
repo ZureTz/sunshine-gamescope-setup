@@ -458,3 +458,17 @@ Moonlight 中 HDR 开关启用 10-bit 协商；Gamescope 和游戏保持 SDR，�
 - `gamescope/build-input-route.sh` 以 `-O2 -Wall -Wextra -Werror` 零警告通过，已原子替换 `gamescope/input-route.so`。
 - 独立无头 Gamescope 自动化验证通过：`View→RB`、同时 `View+RB`、先松开 `View` 三组测试均精确产生 `1/1` 次 `F12` 且对 UHID `View/RB` 泄漏均为 `0`；短按 `View` `80 ms` 合成释放脉宽 `45.0 ms`；按住 `RB 150 ms` 后按 `View` 与长按 `View 360 ms`（`300.1 ms` 透传）均零误触并正常透传；`libvirtualhid Keyboard` `KEY_A` 回归测试通过（`1/1`）。
 - 已在无游戏运行（`game_running: false`）下重启 `app-dev.lizardbyte.app.Sunshine.service`（`ActiveState=active`、`SubState=running`、`NRestarts=0`），`journalctl` 确认 `[sunshine-input] Capture source routing ready: Gamescope` 等全部勾子已加载，新版 `input-route.so` 已在线生效。
+
+
+### 2026-12-17 消除串流多重限帧与 59.94/60 Hz 拍频冲突及提升合成/编码调度优先级
+
+- **单一精确限帧与消除 NTSC 拍频漂移**：
+  - `gamescope/stream_fps.py` 保留 `normalize_fps` 返回整数刷新率供 `gamescope -r` 使用，同时新增 `normalize_fps_limit` 为 `mangohud-stream.conf` 输出精确浮点限帧（例如 Sunshine 按 `16.683333 ms` 步进或客户端传递 `SUNSHINE_CLIENT_FPS=59` 时输出 `fps_limit=59.94006`），并将 `fps_limit_method` 从 `late` 切换为 `early`，避免 `60.00 Hz` 与 `59.94 Hz` 每 16.7 秒产生 1 帧相位溢出。
+  - `gamescope/control.py` 与 `gamescope/run.py` 同步传递 `fps_limit`，并从 headless `gamescope` 启动参数移除冗余的 `--framerate-limit`，避免合成器额外对帧率做叠加节流。
+- **合成与编码进程调度优先级提升**：
+  - `gamescope/run.py` 与 `gamescope/private-session.py` 分别通过 `/usr/bin/nice -n -11` 启动 `gamescope` 与 `setpriv --no-new-privs /usr/bin/sunshine`（利用系统已有的 `@audio` / PAM `nice -11` 权限，同时保留 `--no-new-privs` 确保 `LD_PRELOAD=input-route.so:capture-shm.so` 正常工作）。
+  - `gamescope/session-host.py` 启动时自动将自身及后续 Steam/游戏子进程优先级复位回 `nice 0`，防止游戏反过来抢占合成器调度优先权。
+- **Steam 启动隔离与 Xbox 手柄状态机完善**：
+  - `bin/steam-gaming` 与 `gamescope/session-host.py` 为无头 Gamescope 会话隔离 `XMODIFIERS` / `GTK_IM_MODULE` / `QT_IM_MODULE` / `SDL_IM_MODULE` 输入法环境变量，完善 SteamRT3 容器进程状态检测及首次启动重试逻辑。
+  - `gamescope/input-route.c` 补充 `UHID_DESTROY` 槽位清理、Xbox 长按 `View` 后的干净 `Guide` 脉冲触发、Guide 摇杆漂移死区收敛，并将先按 `RB` 容差微调至 `180 ms`。
+- 修改前备份：`~/.local/share/sunshine-setup/pacing-fix-backup-20261217/`。

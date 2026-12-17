@@ -6,6 +6,12 @@ from pathlib import Path
 from Xlib import X, Xatom, display
 from stream_games import terminate_streaming_games
 
+try:
+    if os.getpriority(os.PRIO_PROCESS, 0) < 0:
+        os.setpriority(os.PRIO_PROCESS, 0, 0)
+except OSError:
+    pass
+
 ROOT = Path(__file__).parent
 RUNTIME = Path(os.environ['XDG_RUNTIME_DIR']) / 'sunshine-gamescope'
 CURRENT_HZ = int(os.environ.get('SUNSHINE_GAMESCOPE_HZ', '90'))
@@ -15,6 +21,8 @@ steam_mode = None
 desktop_unit = None
 restore_desktop = False
 stopping = False
+# Linux /proc/<pid>/comm truncates to 15 chars ('srt-client-container' -> 'srt-client-cont').
+CONTAINER_COMMS = ('srt-client-cont', 'srt-client-container', 'srt-bwrap', 'pv-adverb')
 
 def steam_processes():
     found = []
@@ -34,10 +42,45 @@ def steam_runtime_processes():
         try:
             if p.stat().st_uid != os.getuid(): continue
             comm = (p/'comm').read_text().strip()
-            if comm in ('steamwebhelper', 'srt-client-container'):
+            if comm == 'steamwebhelper' or comm in CONTAINER_COMMS:
                 found.append(int(p.name))
         except OSError: pass
     return found
+
+def is_steam_update_ui(pid):
+    try:
+        return b'-child-update-ui\x00' in (Path('/proc') / str(pid) / 'cmdline').read_bytes()
+    except OSError:
+        return False
+
+def gamescope_runtime_state():
+    has_container = False
+    has_webhelper = False
+    for p in Path('/proc').iterdir():
+        if not p.name.isdigit(): continue
+        try:
+            if p.stat().st_uid != os.getuid(): continue
+            comm = (p/'comm').read_text().strip()
+            if comm != 'steamwebhelper' and comm not in CONTAINER_COMMS:
+                continue
+            if b'SUNSHINE_GAMESCOPE=1' not in (p/'environ').read_bytes().split(b'\0'):
+                continue
+            if comm == 'steamwebhelper':
+                has_webhelper = True
+            else:
+                has_container = True
+        except OSError:
+            pass
+    return has_container, has_webhelper
+
+def reap_steam_child():
+    global steam_child
+    if steam_child is not None and steam_child.poll() is not None:
+        try:
+            steam_child.wait(timeout=1)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        steam_child = None
 
 def steam_launcher_processes():
     found = []
@@ -69,7 +112,7 @@ def active_steam_pid():
         return None
     p = Path('/proc') / str(pid)
     try:
-        if p.stat().st_uid == os.getuid() and (p / 'comm').read_text().strip() == 'steam':
+        if p.stat().st_uid == os.getuid() and (p / 'comm').read_text().strip() == 'steam' and not is_steam_update_ui(pid):
             return pid
     except OSError:
         pass
@@ -192,6 +235,10 @@ def steam_client_env(mode, direct=False):
         'MANGOHUD_CONFIGFILE',
         'ENABLE_GAMESCOPE_WSI',
         'LD_PRELOAD',
+        'XMODIFIERS',
+        'GTK_IM_MODULE',
+        'QT_IM_MODULE',
+        'SDL_IM_MODULE',
     ):
         env.pop(key, None)
     for key in list(env):
@@ -212,7 +259,9 @@ def start_steam(appid=None):
     global steam_child, steam_mode, restore_desktop
     mode = 'direct' if appid is not None else 'bigpicture'
     processes = steam_processes()
-    if processes and all(inside for _, inside in processes) and steam_mode == mode:
+    master_now = active_steam_pid()
+    live_pids = {pid for pid, inside in processes if inside}
+    if processes and all(inside for _, inside in processes) and steam_mode == mode and master_now is not None and master_now in live_pids:
         if appid is None:
             subprocess.Popen(['/usr/bin/steam', 'steam://open/bigpicture'], env=steam_client_env(mode), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return 'Steam is already running in Gamescope.'
@@ -234,20 +283,40 @@ def start_steam(appid=None):
     else:
         show_idle()
         arguments = ['-gamepadui']
-    with (ROOT/'steam.log').open('a') as log:
-        steam_child = subprocess.Popen([str(Path.home()/'.local/bin/steam-gaming'), *arguments], env=env, stdout=log, stderr=subprocess.STDOUT)
-    deadline = time.monotonic()+25
-    while time.monotonic() < deadline:
-        live = {pid for pid, inside in steam_processes() if inside}
-        master = active_steam_pid()
-        if master is not None and master in live:
-            steam_mode = mode
-            if appid is not None:
-                return f'Steam requested game {appid} directly at 2560x1440, {CURRENT_HZ} Hz, without Big Picture.'
-            window.unmap(); d.flush()
-            return f'Steam started in Gamescope at {screen.width_in_pixels}x{screen.height_in_pixels}, {CURRENT_HZ} Hz; capture output is native 2560x1440.'
-        if steam_child.poll() is not None and not live: break
-        time.sleep(.2)
+    reap_steam_child()
+    for attempt in range(2):
+        with (ROOT/'steam.log').open('a') as log:
+            steam_child = subprocess.Popen([str(Path.home()/'.local/bin/steam-gaming'), *arguments], env=env, stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 25
+        stable_master = None
+        stable_since = 0.0
+        while time.monotonic() < deadline:
+            live = {pid for pid, inside in steam_processes() if inside and not is_steam_update_ui(pid)}
+            master = active_steam_pid()
+            has_container, has_webhelper = gamescope_runtime_state()
+            now = time.monotonic()
+            if master is not None and master in live and (has_container or has_webhelper):
+                if master != stable_master:
+                    stable_master = master
+                    stable_since = now
+                if has_webhelper or (now - stable_since) >= 1.5:
+                    steam_mode = mode
+                    if appid is not None:
+                        return f'Steam requested game {appid} directly at 2560x1440, {CURRENT_HZ} Hz, without Big Picture.'
+                    window.unmap(); d.flush()
+                    return f'Steam started in Gamescope at {screen.width_in_pixels}x{screen.height_in_pixels}, {CURRENT_HZ} Hz; capture output is native 2560x1440.'
+            else:
+                stable_master = None
+            if steam_child.poll() is not None and not live and not has_container:
+                break
+            time.sleep(.2)
+        reap_steam_child()
+        if attempt == 0:
+            print('Steam exited during SteamRT bootstrap; draining helpers before retry.', flush=True)
+            drain_deadline = time.monotonic() + 6
+            while (steam_processes() or steam_runtime_processes() or steam_launcher_processes()) and time.monotonic() < drain_deadline:
+                time.sleep(.2)
+            continue
     if restore_desktop and not steam_processes(): launch_desktop()
     raise RuntimeError('Steam failed to start in Gamescope. See gamescope/steam.log.')
 
@@ -306,6 +375,7 @@ server = socket.socket(socket.AF_UNIX); server.bind(str(path)); path.chmod(0o600
 (RUNTIME/'display.json').write_text(json.dumps({'DISPLAY': os.environ['DISPLAY'], 'WAYLAND_DISPLAY': os.environ.get('WAYLAND_DISPLAY') or os.environ['LIBEI_SOCKET'].removesuffix('-ei')}))
 try:
     while not stopping:
+        reap_steam_child()
         ready, _, _ = select.select([server, d], [], [], 1)
         if d in ready:
             while d.pending_events():

@@ -13,6 +13,12 @@ STREAM_MANGOHUD_CONF = ROOT / 'mangohud-stream.conf'
 BLACKLIST = 'zenity,protonplus,lsfg-vk-ui,bazzar,gnome-calculator,pamac-manager,lact,ghb,bitwig-studio,ptyxis,yumex,steam,steamwebhelper'
 
 _NTSC_MAP = {29: 30, 59: 60, 119: 120, 143: 144}
+_NTSC_EXACT_MAP = {
+    29: 30000.0 / 1001.0,
+    59: 60000.0 / 1001.0,
+    119: 120000.0 / 1001.0,
+    143: 144000.0 / 1001.0,
+}
 _PACING_RE = re.compile(r'Sunshine (?:frame )?pacing(?:: enabled| required:) \(?([0-9]+(?:\.[0-9]+)?)ms\)?')
 
 
@@ -30,8 +36,26 @@ def normalize_fps(value, default=None):
     return default
 
 
+def normalize_fps_limit(value, default=None):
+    """Format a requested or measured FPS limit string, preserving exact NTSC rates for MangoHud."""
+    if value is None or value == '' or isinstance(value, bool):
+        return default
+    try:
+        raw = float(value)
+    except (TypeError, ValueError):
+        return default
+    if abs(raw - round(raw)) < 1e-6 and int(round(raw)) in _NTSC_EXACT_MAP:
+        raw = _NTSC_EXACT_MAP[int(round(raw))]
+    if not (23.9 <= raw <= 240.5):
+        return default
+    nearest = int(round(raw))
+    if abs(raw - nearest) < 1e-4 and MIN_FPS <= nearest <= MAX_FPS:
+        return str(nearest)
+    return f'{raw:.5f}'.rstrip('0').rstrip('.')
+
+
 def fps_from_pacing_line(line):
-    """Extract normalized target FPS from a Sunshine PipeWire frame pacing log line."""
+    """Extract normalized MangoHud target FPS string from a Sunshine PipeWire frame pacing log line."""
     match = _PACING_RE.search(line)
     if not match:
         return None
@@ -41,18 +65,25 @@ def fps_from_pacing_line(line):
         return None
     if ms <= 0:
         return None
-    return normalize_fps(1000.0 / ms)
+    raw = 1000.0 / ms
+    nearest = int(round(raw))
+    if MIN_FPS <= nearest <= MAX_FPS:
+        if abs(ms - (1000.0 / nearest)) <= 0.0005:
+            return str(nearest)
+        if abs(ms - (1001.0 / nearest)) <= 0.0005:
+            return normalize_fps_limit(nearest * 1000.0 / 1001.0)
+    return normalize_fps_limit(raw)
 
 
 def write_stream_mangohud_conf(fps):
     """Atomically write the streaming-only MangoHud config if content changed."""
-    fps = normalize_fps(fps)
-    if fps is None:
+    fps_limit = normalize_fps_limit(fps)
+    if fps_limit is None:
         raise ValueError('Invalid FPS value; must be between 24 and 240.')
     content = (
         'no_display\n'
-        f'fps_limit={fps}\n'
-        'fps_limit_method=late\n'
+        f'fps_limit={fps_limit}\n'
+        'fps_limit_method=early\n'
         f'blacklist={BLACKLIST}\n'
     )
     if STREAM_MANGOHUD_CONF.exists():
