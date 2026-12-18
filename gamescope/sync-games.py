@@ -1,15 +1,18 @@
 #!/usr/bin/python3
-"""Build direct Moonlight entries from installed Steam games; no resident watcher."""
+"""Build direct Moonlight entries from installed Steam games and watch for library changes."""
 import argparse
 import collections
 import errno
+import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -19,6 +22,8 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent
 STEAM = Path.home() / '.local/share/Steam'
 APPS = Path.home() / '.config/sunshine/apps.json'
+LOCK_FILE = ROOT / '.sync-games.lock'
+BUSY_EXIT_CODE = 75
 # Installed utilities are not games. Runtimes and soundtrack packages are
 # excluded by name below; their manifests otherwise resemble game installs.
 UTILITIES = {'431960', '993090'}  # Wallpaper Engine, Lossless Scaling
@@ -27,13 +32,65 @@ BIG_PICTURE_NAME = '01 Steam Big Picture'
 UTILITY_NAMES = {'Desktop (KDE)', 'Steam Big Picture', DESKTOP_NAME, BIG_PICTURE_NAME}
 
 
-def installed_games():
-    libraries = vdf.loads((STEAM / 'steamapps/libraryfolders.vdf').read_text())['libraryfolders']
-    games = {}
+def _library_steamapps_dirs(steam_root=STEAM):
+    libraries = vdf.loads((steam_root / 'steamapps/libraryfolders.vdf').read_text())['libraryfolders']
+    dirs = []
+    seen = set()
     for library in libraries.values():
         if not isinstance(library, dict) or 'path' not in library:
             continue
         steamapps = Path(library['path']) / 'steamapps'
+        key = str(steamapps)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(steamapps)
+    return sorted(dirs, key=str)
+
+
+def library_stat_signature(steam_root=STEAM, cache=None):
+    """Cheap stat-only snapshot of libraryfolders.vdf and appmanifest_*.acf files."""
+    vdf_path = steam_root / 'steamapps/libraryfolders.vdf'
+    vdf_st = vdf_path.stat()
+    vdf_sig = (vdf_st.st_mtime_ns, vdf_st.st_size)
+    if cache is not None and cache.get('vdf_sig') == vdf_sig and 'dirs' in cache:
+        dirs = cache['dirs']
+    else:
+        dirs = _library_steamapps_dirs(steam_root)
+        if cache is not None:
+            cache['vdf_sig'] = vdf_sig
+            cache['dirs'] = dirs
+    entries = []
+    for steamapps in dirs:
+        try:
+            dir_st = steamapps.stat()
+        except OSError:
+            entries.append((str(steamapps), False, 0, ()))
+            continue
+        manifests = []
+        try:
+            with os.scandir(steamapps) as it:
+                for entry in it:
+                    name = entry.name
+                    if not (name.startswith('appmanifest_') and name.endswith('.acf')):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    manifests.append((name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            entries.append((str(steamapps), False, 0, ()))
+            continue
+        manifests.sort()
+        entries.append((str(steamapps), True, dir_st.st_mtime_ns, tuple(manifests)))
+    return (vdf_sig, tuple(entries))
+
+
+def installed_games(steam_root=STEAM):
+    games = {}
+    for steamapps in _library_steamapps_dirs(steam_root):
+        if not steamapps.is_dir():
+            continue
         for manifest in steamapps.glob('appmanifest_*.acf'):
             app = vdf.loads(manifest.read_text())['AppState']
             appid, name = app['appid'], app['name']
@@ -47,6 +104,63 @@ def installed_games():
                 continue
             games[appid] = {'name': name, 'last_played': max(0, int(app.get('LastPlayed', '0')))}
     return games
+
+
+def installed_games_signature(steam_root=STEAM):
+    games = installed_games(steam_root=steam_root)
+    return tuple(sorted((appid, game['name'], game['last_played']) for appid, game in games.items()))
+
+
+class OnDemandLibrarySync:
+    """On-demand Steam library check triggered when Moonlight requests /applist."""
+
+    def __init__(self, sync_cmd, steam_root=STEAM, sync_timeout=20.0, initial_synced=False):
+        self.sync_cmd = list(sync_cmd)
+        self.steam_root = Path(steam_root)
+        self.sync_timeout = float(sync_timeout)
+        self._stat_cache = {}
+        self._last_stat_sig = None
+        self._last_synced_semantic = None
+        if initial_synced:
+            try:
+                self._last_stat_sig = library_stat_signature(self.steam_root, cache=self._stat_cache)
+                self._last_synced_semantic = installed_games_signature(self.steam_root)
+            except Exception:
+                self._last_stat_sig = None
+                self._last_synced_semantic = None
+
+    def sync_if_changed(self):
+        try:
+            stat_sig = library_stat_signature(self.steam_root, cache=self._stat_cache)
+        except Exception as error:
+            return {'ok': True, 'synced': False, 'reason': f'stat-failed:{type(error).__name__}'}
+
+        if self._last_synced_semantic is not None and stat_sig == self._last_stat_sig:
+            return {'ok': True, 'synced': False, 'reason': 'unchanged'}
+
+        try:
+            semantic = installed_games_signature(self.steam_root)
+        except Exception as error:
+            return {'ok': True, 'synced': False, 'reason': f'parse-failed:{type(error).__name__}'}
+
+        if self._last_synced_semantic is not None and semantic == self._last_synced_semantic:
+            self._last_stat_sig = stat_sig
+            return {'ok': True, 'synced': False, 'reason': 'no-installed-change'}
+
+        try:
+            res = subprocess.run(self.sync_cmd, timeout=self.sync_timeout)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f'[library-sync] sync-games failed: {type(error).__name__}', flush=True)
+            return {'ok': False, 'synced': False, 'reason': type(error).__name__}
+
+        if res.returncode == 0:
+            self._last_stat_sig = stat_sig
+            self._last_synced_semantic = semantic
+            return {'ok': True, 'synced': True, 'reason': 'updated'}
+        if res.returncode == BUSY_EXIT_CODE:
+            return {'ok': True, 'synced': False, 'reason': 'session-busy'}
+        print(f'[library-sync] sync-games exited with code {res.returncode}', flush=True)
+        return {'ok': False, 'synced': False, 'reason': f'exit-{res.returncode}'}
 
 
 def session_busy():
@@ -145,13 +259,27 @@ def utility_entries(apps):
     return [desktop, steam]
 
 
-def main(after_session=False):
+def main(after_session=False, fail_if_busy=False):
+    # Serialize concurrent runs (e.g. background library watcher vs --after-session).
+    lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _sync_locked(after_session=after_session, fail_if_busy=fail_if_busy)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _sync_locked(after_session=False, fail_if_busy=False):
     # Names are part of Sunshine's app IDs. Never change them during a live or
     # resumable session. The undo hook runs inside terminate(), after placebo
     # becomes false; an HTTP query from that hook would deadlock the server.
     if not after_session and session_busy():
-        print('Recent sorting deferred until the current Moonlight app ends.', flush=True)
-        return
+        if not fail_if_busy:
+            print('Recent sorting deferred until the current Moonlight app ends.', flush=True)
+        return BUSY_EXIT_CODE if fail_if_busy else 0
     games = installed_games()
     original = APPS.read_bytes()
     config = json.loads(original)
@@ -165,6 +293,9 @@ def main(after_session=False):
         title = name if names[name] == 1 else f'{name} ({appid})'
         entries.append(refresh_on_exit({
             'name': f'02.{rank:0{width}d} {title}',
+            'cmd': f'/usr/bin/python3 {ROOT}/watch-app.py {appid}',
+            'auto-detach': False,
+            'wait-all': False,
             'prep-cmd': [
                 {'do': f'/usr/bin/python3 {ROOT}/capture-select.py gamescope', 'undo': ''},
                 {'do': f'/usr/bin/python3 {ROOT}/control.py start-app {appid}',
@@ -186,20 +317,24 @@ def main(after_session=False):
             if APPS.read_bytes() != original:
                 raise RuntimeError('Sunshine apps changed during synchronization; retry without overwriting them.')
             if not after_session and session_busy():
-                print('Recent sorting deferred: a Moonlight app started during synchronization.', flush=True)
-                return
+                if not fail_if_busy:
+                    print('Recent sorting deferred: a Moonlight app started during synchronization.', flush=True)
+                return BUSY_EXIT_CODE if fail_if_busy else 0
             os.replace(temp, APPS)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
     print(f'Moonlight direct game entries sorted by last played: {len(entries)}', flush=True)
+    return 0
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--after-session', action='store_true',
                         help='Internal Sunshine undo hook; the app is being terminated.')
+    parser.add_argument('--fail-if-busy', action='store_true',
+                        help='Exit with code 75 when deferred by an active Moonlight session.')
     args = parser.parse_args()
     if args.after_session and not os.environ.get('SUNSHINE_APP_ID'):
         parser.error('--after-session is reserved for Sunshine undo commands')
-    main(after_session=args.after_session)
+    raise SystemExit(main(after_session=args.after_session, fail_if_busy=args.fail_if_busy))

@@ -43,6 +43,7 @@ try:
         LD_PRELOAD=str(root / 'input-route.so') + ':' + str(root / 'capture-shm.so'),
         GAMESCOPE_CAPTURE_MODE=str(runtime / 'capture-mode'),
         GAMESCOPE_DESKTOP_WAYLAND=desktop_env['WAYLAND_DISPLAY'],
+        SUNSHINE_SUPERVISOR_SOCK=str(runtime / 'supervisor.sock'),
     )
     env.pop('SUNSHINE_SDR_TO_HDR', None)
     env.pop('SUNSHINE_NATIVE_HDR', None)

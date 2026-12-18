@@ -23,7 +23,10 @@
 #include <stdint.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include "input-geometry.h"
 
 #define MAXFD 65536
@@ -97,6 +100,10 @@ static int cursor_dirty;
 
 static size_t capture_mode_size;
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t applist_sync_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char supervisor_sock_path[256];
+static uint64_t last_applist_sync_ns;
+#define APPLIST_SYNC_MIN_INTERVAL_NS 1000000000ULL
 static pthread_t chord_thread;
 static pthread_cond_t chord_cond;
 static int chord_thread_started;
@@ -214,10 +221,15 @@ __attribute__((constructor)) static void init_route(void) {
                 syscall(SYS_close, fd);
             }
         }
+        const char *sup = getenv("SUNSHINE_SUPERVISOR_SOCK");
+        if (sup && sup[0] && strlen(sup) < sizeof(supervisor_sock_path)) {
+            snprintf(supervisor_sock_path, sizeof(supervisor_sock_path), "%s", sup);
+        }
         fprintf(stderr, "[sunshine-input] Capture source routing ready: %s\n",
                 desktop_mode() ? "KDE desktop" : "Gamescope");
         /* Never preload this helper into applications launched by Sunshine. */
         unsetenv("LD_PRELOAD");
+        unsetenv("SUNSHINE_SUPERVISOR_SOCK");
     }
 }
 
@@ -235,6 +247,61 @@ __attribute__((destructor)) static void stop_route(void) {
     pthread_mutex_unlock(&mutex);
     if (join) pthread_join(th, NULL);
     input_geometry_stop();
+}
+
+static void sync_games_before_applist(void) {
+    if (!enabled || !supervisor_sock_path[0]) return;
+    int saved_errno = errno;
+    pthread_mutex_lock(&applist_sync_mutex);
+    uint64_t now_ns = monotonic_ns();
+    if (last_applist_sync_ns && now_ns - last_applist_sync_ns < APPLIST_SYNC_MIN_INTERVAL_NS) {
+        pthread_mutex_unlock(&applist_sync_mutex);
+        errno = saved_errno;
+        return;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        struct timeval snd_tv = {.tv_sec = 2, .tv_usec = 0};
+        struct timeval rcv_tv = {.tv_sec = 5, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        size_t slen = strlen(supervisor_sock_path);
+        if (slen < sizeof(addr.sun_path)) {
+            memcpy(addr.sun_path, supervisor_sock_path, slen + 1);
+            if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                static const char req[] = "{\"command\":\"sync-games\"}\n";
+                ssize_t sent = send(fd, req, sizeof(req) - 1, MSG_NOSIGNAL);
+                if (sent == (ssize_t)(sizeof(req) - 1)) {
+                    char resp[256];
+                    ssize_t got = recv(fd, resp, sizeof(resp) - 1, 0);
+                    (void)got;
+                }
+                last_applist_sync_ns = monotonic_ns();
+            }
+        }
+        syscall(SYS_close, fd);
+    }
+    pthread_mutex_unlock(&applist_sync_mutex);
+    errno = saved_errno;
+}
+
+/* Sunshine checks std::filesystem::last_write_time(apps.json, ec) on every
+ * Moonlight /applist request before reloading apps.json. Trigger an on-demand
+ * Steam library sync right before stat'ing apps.json so newly installed or
+ * uninstalled games appear immediately without background polling.
+ */
+int64_t _ZNSt10filesystem15last_write_timeERKNS_7__cxx114pathERSt10error_code(
+    const void *path, void *ec) {
+    static int64_t (*real_lwt)(const void *, void *);
+    if (!real_lwt) {
+        real_lwt = dlsym(RTLD_NEXT, "_ZNSt10filesystem15last_write_timeERKNS_7__cxx114pathERSt10error_code");
+    }
+    sync_games_before_applist();
+    if (!real_lwt) return 0;
+    return real_lwt(path, ec);
 }
 
 /* Sunshine queries Wayland output geometry when a capture starts. Follow

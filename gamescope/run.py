@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Supervise Gamescope and Sunshine as one existing user service."""
-import json, os, re, select, signal, socket, subprocess, time
+import importlib.util, json, os, re, select, signal, socket, subprocess, time
 from pathlib import Path
 from stream_fps import DEFAULT_FPS, normalize_fps, normalize_fps_limit, write_stream_mangohud_conf
 
@@ -10,7 +10,22 @@ active_gs = None
 active_keep = None
 active_sun = None
 sup_server = None
+library_sync = None
 sup_path = RUNTIME / 'supervisor.sock'
+
+
+def load_library_sync(initial_synced):
+    try:
+        spec = importlib.util.spec_from_file_location('sync_games_mod', ROOT / 'sync-games.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.OnDemandLibrarySync(
+            ['/usr/bin/python3', str(ROOT / 'sync-games.py'), '--fail-if-busy'],
+            initial_synced=initial_synced,
+        )
+    except Exception as error:
+        print('Could not initialize on-demand Steam library sync:', type(error).__name__, error, flush=True)
+        return None
 
 
 def stop(*_):
@@ -108,12 +123,15 @@ def start_gamescope_stack(base_env, fps, append_log=False):
 
 
 def main():
-    global active_gs, active_keep, active_sun, sup_server
+    global active_gs, active_keep, active_sun, sup_server, library_sync
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    initial_synced = False
     try:
         subprocess.run(['/usr/bin/python3', str(ROOT / 'sync-games.py')], check=True, timeout=20)
+        initial_synced = True
     except (OSError, subprocess.SubprocessError) as error:
         print('Could not refresh game entries; using the saved Sunshine list:', type(error).__name__, flush=True)
+    library_sync = load_library_sync(initial_synced=initial_synced)
     env = os.environ.copy()
     for k in ('LD_PRELOAD', 'MANGOHUD', 'MANGOHUD_CONFIG', 'MANGOHUD_CONFIGFILE', '__EGL_VENDOR_LIBRARY_FILENAMES'):
         env.pop(k, None)
@@ -175,6 +193,16 @@ def main():
                             'gamescope_pid': active_gs.pid,
                             'message': json.dumps({'gamescope_hz': current_fps, 'gamescope_pid': active_gs.pid}),
                         }
+                    elif cmd == 'sync-games':
+                        if library_sync is None:
+                            reply = {'ok': False, 'synced': False, 'message': 'Library sync unavailable'}
+                        else:
+                            res = library_sync.sync_if_changed()
+                            reply = {
+                                'ok': bool(res.get('ok')),
+                                'synced': bool(res.get('synced')),
+                                'message': res.get('reason', ''),
+                            }
                     elif cmd == 'ensure-fps':
                         target_fps = normalize_fps(req.get('fps'))
                         if target_fps is None:

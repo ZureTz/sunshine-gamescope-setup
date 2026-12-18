@@ -472,3 +472,14 @@ Moonlight 中 HDR 开关启用 10-bit 协商；Gamescope 和游戏保持 SDR，�
   - `bin/steam-gaming` 与 `gamescope/session-host.py` 为无头 Gamescope 会话隔离 `XMODIFIERS` / `GTK_IM_MODULE` / `QT_IM_MODULE` / `SDL_IM_MODULE` 输入法环境变量，完善 SteamRT3 容器进程状态检测及首次启动重试逻辑。
   - `gamescope/input-route.c` 补充 `UHID_DESTROY` 槽位清理、Xbox 长按 `View` 后的干净 `Guide` 脉冲触发、Guide 摇杆漂移死区收敛，并将先按 `RB` 容差微调至 `180 ms`。
 - 修改前备份：`~/.local/share/sunshine-setup/pacing-fix-backup-20261217/`。
+
+
+### 2026-12-18 直连游戏退出自动结束串流会话 & Moonlight 连接按需刷新游戏列表
+
+- **直连 Steam 游戏退出自动关闭当前 Sunshine 会话（`gamescope/watch-app.py`、`gamescope/sync-games.py`）**：
+  - 新增 `gamescope/watch-app.py`，由 `gamescope/sync-games.py` 绑定为所有 `02.xx` 直连 Steam 游戏入口的前台 `cmd`（同时设置 `"auto-detach": false`、`"wait-all": false`；`00 Desktop (KDE)` 与 `01 Steam Big Picture` 保持手动退出）。
+  - 监控目标游戏对应的 Steam `reaper SteamLaunch AppId=<appid>` 进程（显式忽略首次启动安装脚本 `Install=1` / `iscriptevaluator.exe`，并排除 `fossilize_replay`、`wineserver` 等非游戏进程）；游戏退出并持续 `3 s` 确认后自动以退出码 `0` 结束，触发 Sunshine 的 `controlBroadcastThread` 执行全部 `undo` 钩子（`control.py end-stream` 正常关闭串流 Steam / 恢复本地桌面 Steam、`sync-games.py --after-session` 刷新最近游玩排序）并向 Moonlight 发送正常终止包（`0x80030023`）自动关流；收到 `SIGTERM` 时立即退出以支持 Moonlight 手动退出零延迟。
+- **Moonlight 拉取应用列表（`/applist`）时按需同步游戏库（零后台轮询）**：
+  - `gamescope/private-session.py` 将 `SUNSHINE_SUPERVISOR_SOCK` 传入 Sunshine 进程，`gamescope/input-route.c` 在初始化读入后立即清理环境变量，并拦截 Sunshine 每次处理 `/applist` 时对 `apps.json` 调用的 `std::filesystem::last_write_time(path, ec)`，在真正 `stat` 前通过 UNIX socket 向 `run.py` 发送 `{"command":"sync-games"}`（带 `1 s` 节流、独立互斥锁与超时放行保护），使当次 `/applist` 即可读到最新游戏列表。
+  - `gamescope/run.py` 与 `gamescope/sync-games.py` 新增 `sync-games` RPC 与 `OnDemandLibrarySync`（先用缓存 `stat()` 快速判断 `libraryfolders.vdf` 与 `appmanifest_*.acf` 变化，仅在已安装游戏集合真实变化且无活动串流会话时才更新 `apps.json`，忽略下载中状态，并通过 `.sync-games.lock` 文件锁串行化并发调用）。
+- 修改前备份：`~/.local/share/sunshine-setup/library-watch-backup-20261218/`。
