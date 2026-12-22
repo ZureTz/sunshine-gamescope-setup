@@ -49,8 +49,17 @@ try:
     env.pop('SUNSHINE_NATIVE_HDR', None)
     # Resolve the stable AMD PCI path each start; DRM render-node numbers may change.
     adapter = Path('/dev/dri/by-path/pci-0000:66:00.0-render').resolve(strict=True)
+    backend = env.get('SUNSHINE_BACKEND', 'vibeshine').strip().lower()
+    vibeshine_bin = root.parent / 'vibeshine/bin/vibeshine'
+    if backend == 'vibeshine' and vibeshine_bin.is_file():
+        # Pin Vulkan PyroWave to AMD Radeon 780M (RADV) so RTX 4060 stays dedicated to Gamescope rendering.
+        env.setdefault('VK_DRIVER_FILES', '/usr/share/vulkan/icd.d/radeon_icd.json')
+        server_bin = str(vibeshine_bin)
+    else:
+        server_bin = '/usr/bin/sunshine'
+    print(f'[private-session] Launching streaming backend: {server_bin} (adapter={adapter})', flush=True)
     sun = subprocess.Popen(
-        ['/usr/bin/nice', '-n', '-11', '/usr/bin/setpriv', '--no-new-privs', '/usr/bin/sunshine', 'adapter_name=' + str(adapter)],
+        ['/usr/bin/nice', '-n', '-11', '/usr/bin/setpriv', '--no-new-privs', server_bin, 'adapter_name=' + str(adapter)],
         env=env, stdout=subprocess.PIPE, text=True, errors='replace', bufsize=1,
     )
     children.append(sun)

@@ -22,6 +22,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent
 STEAM = Path.home() / '.local/share/Steam'
 APPS = Path.home() / '.config/sunshine/apps.json'
+MIRROR_APPS = Path.home() / '.config/vibeshine/apps.json'
 LOCK_FILE = ROOT / '.sync-games.lock'
 BUSY_EXIT_CODE = 75
 # Installed utilities are not games. Runtimes and soundtrack packages are
@@ -296,6 +297,7 @@ def _sync_locked(after_session=False, fail_if_busy=False):
             'cmd': f'/usr/bin/python3 {ROOT}/watch-app.py {appid}',
             'auto-detach': False,
             'wait-all': False,
+            'exit-timeout': 0,
             'prep-cmd': [
                 {'do': f'/usr/bin/python3 {ROOT}/capture-select.py gamescope', 'undo': ''},
                 {'do': f'/usr/bin/python3 {ROOT}/control.py start-app {appid}',
@@ -324,6 +326,24 @@ def _sync_locked(after_session=False, fail_if_busy=False):
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
+    if MIRROR_APPS.parent.is_dir():
+        desired = APPS.read_bytes()
+        try:
+            current_mirror = MIRROR_APPS.read_bytes()
+        except OSError:
+            current_mirror = None
+        if current_mirror != desired:
+            fd, temp = tempfile.mkstemp(prefix='.direct-games-', dir=MIRROR_APPS.parent)
+            try:
+                with os.fdopen(fd, 'wb') as out:
+                    out.write(desired)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.chmod(temp, APPS.stat().st_mode & 0o777)
+                os.replace(temp, MIRROR_APPS)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
     print(f'Moonlight direct game entries sorted by last played: {len(entries)}', flush=True)
     return 0
 

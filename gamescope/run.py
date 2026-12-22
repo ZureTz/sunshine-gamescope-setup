@@ -109,7 +109,7 @@ def start_gamescope_stack(base_env, fps, append_log=False):
         with (ROOT / 'keepalive.log').open(mode) as log:
             keep_command = [
                 'gst-launch-1.0', '-q', 'pipewiresrc', 'target-object=' + str(serial),
-                '!', 'video/x-raw,format=BGRx', '!', 'fakesink', 'sync=false',
+                '!', 'video/x-raw,format=BGRx', '!', 'fakesink', 'sync=false', 'enable-last-sample=false',
             ]
             keep = subprocess.Popen(keep_command, env=gs_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         time.sleep(0.4)
@@ -137,9 +137,12 @@ def main():
         env.pop(k, None)
     (RUNTIME / 'desktop-env.json').write_text(json.dumps(env))
     (RUNTIME / 'desktop-env.json').chmod(0o600)
-    imports = subprocess.run(['nm', '-D', '/usr/bin/sunshine'], capture_output=True, text=True, check=True).stdout
+    backend = env.get('SUNSHINE_BACKEND', 'vibeshine').strip().lower()
+    vibeshine_bin = ROOT.parent / 'vibeshine/bin/vibeshine'
+    server_bin = str(vibeshine_bin) if (backend == 'vibeshine' and vibeshine_bin.is_file()) else '/usr/bin/sunshine'
+    imports = subprocess.run(['nm', '-D', server_bin], capture_output=True, text=True, check=True).stdout
     if 'libevdev_uinput_create_from_device' not in imports or ' write@' not in imports:
-        raise RuntimeError('Sunshine input ABI changed; revalidate input isolation before use.')
+        raise RuntimeError(f'Streaming server ({server_bin}) input ABI changed; revalidate input isolation before use.')
     # Standard SDR Gamescope output (HDR and color-conversion shims disabled).
     for key in ('GAMESCOPE_PIPEWIRE_HDR', 'SUNSHINE_NATIVE_HDR', 'SUNSHINE_SDR_TO_HDR', 'DXVK_HDR', 'ENABLE_GAMESCOPE_WSI'):
         env.pop(key, None)
@@ -150,7 +153,9 @@ def main():
     write_stream_mangohud_conf(current_fps)
     active_gs, active_keep, node_id, serial, display = start_gamescope_stack(clean_gs_env, current_fps, append_log=False)
 
-    (Path.home() / '.config/sunshine/portal_token').write_text('gamescope-session')
+    for cfg_dir in (Path.home() / '.config/sunshine', Path.home() / '.config/vibeshine'):
+        if cfg_dir.is_dir():
+            (cfg_dir / 'portal_token').write_text('gamescope-session')
     env['GAMESCOPE_PRIVATE_PORTAL'] = '1'
     env['GAMESCOPE_ORIGINAL_BUS'] = env['DBUS_SESSION_BUS_ADDRESS']
     active_sun = subprocess.Popen(

@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/mman.h>
@@ -27,6 +28,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include "input-geometry.h"
 
 #define MAXFD 65536
@@ -104,6 +106,16 @@ static pthread_mutex_t applist_sync_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char supervisor_sock_path[256];
 static uint64_t last_applist_sync_ns;
 #define APPLIST_SYNC_MIN_INTERVAL_NS 1000000000ULL
+
+static pthread_mutex_t proc_race_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define PROC_OWNER_SLOTS 4
+#define PROC_OWNER_HOLD_NS 60000000000ULL
+struct proc_teardown_owner {
+    pid_t pid;
+    pthread_t thread;
+    uint64_t until_ns;
+};
+static struct proc_teardown_owner proc_owners[PROC_OWNER_SLOTS];
 static pthread_t chord_thread;
 static pthread_cond_t chord_cond;
 static int chord_thread_started;
@@ -185,7 +197,8 @@ __attribute__((constructor)) static void init_route(void) {
         exe[n] = 0;
         const char *base = strrchr(exe, '/');
         base = base ? base + 1 : exe;
-        if (strcmp(base, "sunshine") && strcmp(base, "input-route-check") && strcmp(base, "input-route-test"))
+        if (strcmp(base, "sunshine") && strcmp(base, "vibeshine") && strcmp(base, "vibepollo") &&
+            strcmp(base, "input-route-check") && strcmp(base, "input-route-test"))
             enabled = 0;
     }
     if (enabled) {
@@ -288,6 +301,10 @@ static void sync_games_before_applist(void) {
     errno = saved_errno;
 }
 
+void gamescope_sync_games_before_applist(void) {
+    sync_games_before_applist();
+}
+
 /* Sunshine checks std::filesystem::last_write_time(apps.json, ec) on every
  * Moonlight /applist request before reloading apps.json. Trigger an on-demand
  * Steam library sync right before stat'ing apps.json so newly installed or
@@ -302,6 +319,109 @@ int64_t _ZNSt10filesystem15last_write_timeERKNS_7__cxx114pathERSt10error_code(
     sync_games_before_applist();
     if (!real_lwt) return 0;
     return real_lwt(path, ec);
+}
+
+/* Guard Sunshine's proc_t::running() vs proc_t::terminate() data race.
+ * Sunshine calls proc_t::running() from /serverinfo and controlBroadcastThread
+ * without holding a lock against proc_t::terminate(). When a monitored app
+ * exits (or is sent SIGTERM/SIGKILL by /cancel), a second thread polling
+ * waitpid(..., WNOHANG) can observe the exit/ECHILD while the first thread is
+ * still running terminate_process_group() or prep-cmd undo hooks, entering
+ * proc_t::terminate() concurrently and corrupting _app_prep_it.
+ *
+ * Claim teardown ownership for the thread that signals or first reaps a child
+ * PID, and report 0 (still running) to other threads' WNOHANG polls on that
+ * PID until teardown completes.
+ */
+static void claim_proc_teardown_locked(pid_t pid, uint64_t now_ns) {
+    if (pid <= 0) return;
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < PROC_OWNER_SLOTS; ++i) {
+        if (proc_owners[i].pid == pid) {
+            slot = i;
+            break;
+        }
+        if (proc_owners[i].pid == 0 || now_ns >= proc_owners[i].until_ns) {
+            slot = i;
+            oldest = 0;
+        } else if (proc_owners[i].until_ns < oldest) {
+            oldest = proc_owners[i].until_ns;
+            slot = i;
+        }
+    }
+    if (slot < 0) slot = 0;
+    proc_owners[slot].pid = pid;
+    proc_owners[slot].thread = pthread_self();
+    proc_owners[slot].until_ns = now_ns + PROC_OWNER_HOLD_NS;
+}
+
+static int proc_owned_by_other_locked(pid_t pid, uint64_t now_ns) {
+    if (pid <= 0) return 0;
+    for (int i = 0; i < PROC_OWNER_SLOTS; ++i) {
+        if (proc_owners[i].pid == pid) {
+            if (now_ns < proc_owners[i].until_ns)
+                return !pthread_equal(pthread_self(), proc_owners[i].thread);
+            proc_owners[i].pid = 0;
+            proc_owners[i].until_ns = 0;
+        }
+    }
+    return 0;
+}
+
+int kill(pid_t pid, int sig) {
+    static int (*real_kill)(pid_t, int);
+    if (!real_kill) real_kill = dlsym(RTLD_NEXT, "kill");
+    if (!real_kill) { errno = ENOSYS; return -1; }
+    if (enabled && (sig == SIGTERM || sig == SIGKILL) && pid != 0 && pid != -1) {
+        pid_t target = pid < 0 ? -pid : pid;
+        int saved_errno = errno;
+        pthread_mutex_lock(&proc_race_mutex);
+        claim_proc_teardown_locked(target, monotonic_ns());
+        pthread_mutex_unlock(&proc_race_mutex);
+        errno = saved_errno;
+    }
+    return real_kill(pid, sig);
+}
+
+int killpg(int pgrp, int sig) {
+    static int (*real_killpg)(int, int);
+    if (!real_killpg) real_killpg = dlsym(RTLD_NEXT, "killpg");
+    if (!real_killpg) { errno = ENOSYS; return -1; }
+    if (enabled && pgrp > 0 && (sig == SIGTERM || sig == SIGKILL)) {
+        int saved_errno = errno;
+        pthread_mutex_lock(&proc_race_mutex);
+        claim_proc_teardown_locked((pid_t)pgrp, monotonic_ns());
+        pthread_mutex_unlock(&proc_race_mutex);
+        errno = saved_errno;
+    }
+    return real_killpg(pgrp, sig);
+}
+
+pid_t waitpid(pid_t pid, int *wstatus, int options) {
+    static pid_t (*real_waitpid)(pid_t, int *, int);
+    if (!real_waitpid) real_waitpid = dlsym(RTLD_NEXT, "waitpid");
+    if (!real_waitpid) { errno = ENOSYS; return -1; }
+    if (enabled && (options & WNOHANG) != 0 && (pid > 0 || pid < -1)) {
+        pid_t target = pid < 0 ? -pid : pid;
+        uint64_t now_ns = monotonic_ns();
+        pthread_mutex_lock(&proc_race_mutex);
+        int blocked = proc_owned_by_other_locked(target, now_ns);
+        pthread_mutex_unlock(&proc_race_mutex);
+        if (blocked) return 0;
+
+        pid_t res = real_waitpid(pid, wstatus, options);
+        if (res > 0) {
+            int saved_errno = errno;
+            pthread_mutex_lock(&proc_race_mutex);
+            claim_proc_teardown_locked(res, monotonic_ns());
+            if (target != res) claim_proc_teardown_locked(target, monotonic_ns());
+            pthread_mutex_unlock(&proc_race_mutex);
+            errno = saved_errno;
+        }
+        return res;
+    }
+    return real_waitpid(pid, wstatus, options);
 }
 
 /* Sunshine queries Wayland output geometry when a capture starts. Follow
@@ -1229,6 +1349,75 @@ int gamescope_cursor_overlay(int frame_w, int frame_h, const uint32_t *bg,
             uint32_t src = cur_pixels[sy * cur_w + sx];
             uint32_t bg_px = bg[fx_row + (x0 + px)];
             patch[py * clip_w + px] = blend_argb_over(src, bg_px);
+        }
+    }
+
+    *out_x = x0;
+    *out_y = y0;
+    *out_w = clip_w;
+    *out_h = clip_h;
+    ret = 1;
+
+out:
+    pthread_mutex_unlock(&mutex);
+    return ret;
+}
+
+int gamescope_cursor_snapshot(int frame_w, int frame_h,
+                              int *out_x, int *out_y, int *out_w, int *out_h,
+                              uint32_t *out_pixels, int max_dim) {
+    if (!enabled || desktop_mode() || !out_x || !out_y || !out_w || !out_h || !out_pixels ||
+        frame_w <= 0 || frame_h <= 0 || max_dim <= 0)
+        return 0;
+
+    uint64_t now_ns = monotonic_ns();
+    uint64_t last_ns = atomic_load_explicit(&last_mouse_ns, memory_order_relaxed);
+    if (!last_ns || now_ns - last_ns > 5000000000ULL)
+        return 0;
+
+    if (pthread_mutex_trylock(&mutex) != 0)
+        return 0;
+
+    int ret = 0;
+    if (!conn || xcb_connection_has_error(conn) != 0) goto out;
+
+    drain_xcb_events();
+    if (cursor_dirty) refresh_cursor_image();
+    if (focus_dirty) refresh_focus_geometry(now_ns);
+
+    if (!conn || xcb_connection_has_error(conn) != 0 ||
+        !cur_has_alpha || cur_w <= 0 || cur_h <= 0 || win_w <= 0 || win_h <= 0 || !cursor_pos_valid)
+        goto out;
+
+    double sx_ratio = (double)frame_w / (double)win_w;
+    double sy_ratio = (double)frame_h / (double)win_h;
+    double scale = sx_ratio < sy_ratio ? sx_ratio : sy_ratio;
+    if (scale <= 0.0) scale = 1.0;
+
+    double off_x = ((double)frame_w - (double)win_w * scale) * 0.5;
+    double off_y = ((double)frame_h - (double)win_h * scale) * 0.5;
+
+    int draw_x = round_int((double)cursor_surf_x * scale + off_x) - cur_xhot;
+    int draw_y = round_int((double)cursor_surf_y * scale + off_y) - cur_yhot;
+
+    int x0 = draw_x < 0 ? 0 : draw_x;
+    int y0 = draw_y < 0 ? 0 : draw_y;
+    int x1 = draw_x + cur_w;
+    int y1 = draw_y + cur_h;
+    if (x1 > frame_w) x1 = frame_w;
+    if (y1 > frame_h) y1 = frame_h;
+
+    int clip_w = x1 - x0;
+    int clip_h = y1 - y0;
+    if (clip_w > max_dim) clip_w = max_dim;
+    if (clip_h > max_dim) clip_h = max_dim;
+    if (clip_w <= 0 || clip_h <= 0) goto out;
+
+    for (int py = 0; py < clip_h; ++py) {
+        int sy = (y0 + py) - draw_y;
+        for (int px = 0; px < clip_w; ++px) {
+            int sx = (x0 + px) - draw_x;
+            out_pixels[py * clip_w + px] = cur_pixels[sy * cur_w + sx];
         }
     }
 

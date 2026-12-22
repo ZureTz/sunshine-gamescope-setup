@@ -21,6 +21,7 @@ steam_mode = None
 desktop_unit = None
 restore_desktop = False
 stopping = False
+DIALOG_APPID = 770
 # Linux /proc/<pid>/comm truncates to 15 chars ('srt-client-container' -> 'srt-client-cont').
 CONTAINER_COMMS = ('srt-client-cont', 'srt-client-container', 'srt-bwrap', 'pv-adverb')
 
@@ -181,7 +182,10 @@ def shutdown_steam():
             while steam_processes() and time.monotonic() < deadline:
                 now = time.monotonic()
                 if now >= next_send:
-                    subprocess.run(['/usr/bin/steam', '-shutdown'], env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                    try:
+                        subprocess.run(['/usr/bin/steam', '-shutdown'], env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
                     next_send = now + 2.0
                 time.sleep(.2)
             if steam_processes(): raise RuntimeError('Steam did not exit; it has been left running. Close its dialog and retry.')
@@ -212,10 +216,44 @@ def validate_appid(value):
 
 def focus_direct_game(appid):
     # Keep a static fallback while the game loads and after it exits.
-    # The selected game stays ahead of Steam windows and notifications.
+    # Priority: selected game > interactive Steam pre-launch dialogs (e.g. Vulkan
+    # shader compilation / Skip, cloud conflict) > static idle backdrop.
     show_idle()
-    screen.root.change_property(d.intern_atom('GAMESCOPECTRL_BASELAYER_APPID'), Xatom.CARDINAL, 32, [appid, 769])
+    screen.root.change_property(d.intern_atom('GAMESCOPECTRL_BASELAYER_APPID'), Xatom.CARDINAL, 32, [appid, DIALOG_APPID, 769])
     d.flush()
+
+
+def tag_direct_dialogs():
+    """Expose interactive Steam pre-launch dialogs (shader cache, cloud sync, etc.)
+    in Gamescope while keeping tiny desktop notification toasts hidden."""
+    if steam_mode != 'direct':
+        return
+    atom_steam_game = d.intern_atom('STEAM_GAME')
+    changed = False
+    try:
+        children = screen.root.query_tree().children
+    except Exception:
+        return
+    for w in children:
+        if w.id == window.id:
+            continue
+        try:
+            attr = w.get_attributes()
+            if attr.map_state != X.IsViewable or attr.override_redirect:
+                continue
+            prop = w.get_full_property(atom_steam_game, Xatom.CARDINAL)
+            if prop and prop.value and prop.value[0] != 0:
+                continue
+            geom = w.get_geometry()
+            # Keep tiny desktop toasts (e.g. 283x70 Steam notifications) hidden.
+            if geom.width <= 360 and geom.height <= 140:
+                continue
+            w.change_property(atom_steam_game, Xatom.CARDINAL, 32, [DIALOG_APPID])
+            changed = True
+        except Exception:
+            continue
+    if changed:
+        d.flush()
 
 def steam_client_env(mode, direct=False):
     # Gamescope runs without --steam, so external STEAM_OVERLAY compositing and
@@ -367,6 +405,7 @@ window = screen.root.create_window(0, 0, screen.width_in_pixels, screen.height_i
 window.set_wm_name('Sunshine Gamescope')
 window.set_wm_class('sunshine-idle', 'SunshineGamescope')
 window.change_property(d.intern_atom('STEAM_GAME'), Xatom.CARDINAL, 32, [769])
+screen.root.change_attributes(event_mask=X.SubstructureNotifyMask)
 gc = window.create_gc(foreground=0xdddddd, background=0x182028)
 show_idle()
 
@@ -378,12 +417,19 @@ try:
         reap_steam_child()
         ready, _, _ = select.select([server, d], [], [], 1)
         if d in ready:
+            saw_map = False
             while d.pending_events():
                 ev = d.next_event()
                 if ev.type == X.Expose:
                     window.draw_text(gc, 40, 80, f'Steam streaming - {screen.width_in_pixels}x{screen.height_in_pixels} / {CURRENT_HZ} Hz')
                     window.draw_text(gc, 40, 115, 'Choose a game in Moonlight to start playing.')
                     d.flush()
+                elif ev.type == X.MapNotify:
+                    saw_map = True
+            if saw_map:
+                tag_direct_dialogs()
+        elif steam_mode == 'direct':
+            tag_direct_dialogs()
         if server in ready:
             conn, _ = server.accept()
             with conn:

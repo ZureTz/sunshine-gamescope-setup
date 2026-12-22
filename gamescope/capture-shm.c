@@ -28,6 +28,8 @@ static int enabled;
 static int upscale_nis;
 static float upscale_sharpness = 0.30f;
 
+static _Atomic(__eglMustCastToProperFunctionPointerType (*)(const char *)) cached_real_egl_get;
+
 static void *real_sym(void *handle, const char *name) {
     static void *(*real_symbol)(void *, const char *);
     if (!real_symbol) real_symbol = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
@@ -35,8 +37,17 @@ static void *real_sym(void *handle, const char *name) {
 }
 
 static __eglMustCastToProperFunctionPointerType call_real_egl_get(const char *name) {
-    static __eglMustCastToProperFunctionPointerType (*real_get)(const char *);
-    if (!real_get) real_get = real_sym(RTLD_NEXT, "eglGetProcAddress");
+    __eglMustCastToProperFunctionPointerType (*real_get)(const char *) =
+        atomic_load_explicit(&cached_real_egl_get, memory_order_acquire);
+    if (!real_get) {
+        real_get = real_sym(RTLD_NEXT, "eglGetProcAddress");
+        if (!real_get) {
+            void *libegl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_NOLOAD);
+            if (!libegl) libegl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+            if (libegl) real_get = real_sym(libegl, "eglGetProcAddress");
+        }
+        if (real_get) atomic_store_explicit(&cached_real_egl_get, real_get, memory_order_release);
+    }
     return real_get ? real_get(name) : NULL;
 }
 
@@ -64,6 +75,8 @@ __attribute__((constructor)) static void init(void) {
     const char *b = strrchr(exe, '/');
     const char *base = b ? b + 1 : exe;
     enabled = !strcmp(base, "sunshine") ||
+              !strcmp(base, "vibeshine") ||
+              !strcmp(base, "vibepollo") ||
               !strcmp(base, "input-route-check") ||
               !strcmp(base, "input-route-test") ||
               !strcmp(base, "nis-upscale-test");
@@ -270,7 +283,16 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *name) {
 
 /* Sunshine's GL loader resolves EGL/GL functions through an explicit dlopen handle. */
 void *dlsym(void *handle, const char *name) {
-    if (enabled && !strcmp(name, "eglGetProcAddress")) return (void *)eglGetProcAddress;
+    if (enabled && !strcmp(name, "eglGetProcAddress")) {
+        void *orig = real_sym(handle, name);
+        if (orig) {
+            atomic_store_explicit(
+                &cached_real_egl_get,
+                (__eglMustCastToProperFunctionPointerType (*)(const char *))orig,
+                memory_order_release);
+        }
+        return (void *)eglGetProcAddress;
+    }
     if (enabled && !strcmp(name, "eglQueryDmaBufFormatsEXT")) return (void *)formats;
     if (enabled && !strcmp(name, "glTexSubImage2D")) return (void *)shm_glTexSubImage2D;
     if (enabled && upscale_nis && !strcmp(name, "glShaderSource")) return (void *)shm_glShaderSource;

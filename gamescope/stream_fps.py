@@ -20,6 +20,8 @@ _NTSC_EXACT_MAP = {
     143: 144000.0 / 1001.0,
 }
 _PACING_RE = re.compile(r'Sunshine (?:frame )?pacing(?:: enabled| required:) \(?([0-9]+(?:\.[0-9]+)?)ms\)?')
+_PW_RAT_FPS_RE = re.compile(r'\[pipewire\] Requested frame rate \[([0-9]+)/([0-9]+),')
+_PW_INT_FPS_RE = re.compile(r'\[pipewire\] Requested frame rate \[([0-9]+(?:\.[0-9]+)?)fps\]')
 
 
 def normalize_fps(value, default=None):
@@ -55,7 +57,19 @@ def normalize_fps_limit(value, default=None):
 
 
 def fps_from_pacing_line(line):
-    """Extract normalized MangoHud target FPS string from a Sunshine PipeWire frame pacing log line."""
+    """Extract normalized MangoHud target FPS string from Sunshine/Vibeshine frame pacing logs."""
+    rat_match = _PW_RAT_FPS_RE.search(line)
+    if rat_match:
+        try:
+            num = float(rat_match.group(1))
+            den = float(rat_match.group(2))
+            if num > 0 and den > 0:
+                return normalize_fps_limit(num / den)
+        except ValueError:
+            pass
+    int_match = _PW_INT_FPS_RE.search(line)
+    if int_match:
+        return normalize_fps_limit(int_match.group(1))
     match = _PACING_RE.search(line)
     if not match:
         return None
@@ -83,7 +97,7 @@ def write_stream_mangohud_conf(fps):
     content = (
         'no_display\n'
         f'fps_limit={fps_limit}\n'
-        'fps_limit_method=early\n'
+        'fps_limit_method=late\n'
         f'blacklist={BLACKLIST}\n'
     )
     if STREAM_MANGOHUD_CONF.exists():
