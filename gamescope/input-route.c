@@ -42,6 +42,7 @@ enum route_kind {
     ROUTE_TOUCHSCREEN = 4,
     ROUTE_PEN_TABLET = 5,
     ROUTE_UHID_XBOX = 6,
+    ROUTE_EVDEV_XBOX = 7,
 };
 
 #define MAX_XBOX_SLOTS 4
@@ -125,9 +126,15 @@ static int chord_stop;
 struct xbox_chord_state {
     int fd;
     int active;
+    int is_evdev;
     int phys_view;
     int phys_rb;
     int phys_guide;
+    int out_view;
+    int out_rb;
+    int out_guide;
+    uint16_t raw_other_mask;
+    int raw_abs[6];
     int view_pending;
     int chord_active;
     int suppress_view;
@@ -149,7 +156,7 @@ static struct xbox_chord_state xbox_slots[MAX_XBOX_SLOTS] = {
 
 struct absolute_state {
     int x, y, min_x, max_x, min_y, max_y;
-    int dirty, slot, touch_down, pending_down, pending_up;
+    int dirty, slot, primary_slot, touch_down, pending_down, pending_up;
 };
 static struct absolute_state absolute[MAXFD];
 
@@ -438,45 +445,114 @@ struct wl_display *wl_display_connect(const char *name) {
     return real_connect(desktop_mode() && desktop ? desktop : geometry ? geometry : name);
 }
 
+static struct xbox_chord_state *find_xbox_slot_locked(int fd);
+static struct xbox_chord_state *alloc_xbox_slot_locked(int fd);
+static void reset_xbox_slot_locked(struct xbox_chord_state *s, int deactivate);
+static void ensure_chord_thread_locked(void);
+
+static int starts_with(const char *s, const char *prefix) {
+    return s && prefix && !strncmp(s, prefix, strlen(prefix));
+}
+
+static int classify_uinput_device(const struct libevdev *dev, const char *name) {
+    if (!name) return ROUTE_NONE;
+    if (!strcmp(name, "libvirtualhid Keyboard") || starts_with(name, "Keyboard passthrough"))
+        return ROUTE_KBD;
+    if (!strcmp(name, "libvirtualhid Mouse (Absolute)") ||
+        (starts_with(name, "Mouse passthrough") &&
+         (strstr(name, "(absolute)") || strstr(name, "(Absolute)"))))
+        return ROUTE_ABS_MOUSE;
+    if (!strcmp(name, "libvirtualhid Mouse") || starts_with(name, "Mouse passthrough"))
+        return ROUTE_REL_MOUSE;
+    if (!strcmp(name, "libvirtualhid Touchscreen") || starts_with(name, "Touch passthrough"))
+        return ROUTE_TOUCHSCREEN;
+    if (!strcmp(name, "libvirtualhid Pen Tablet") || starts_with(name, "Pen passthrough"))
+        return ROUTE_PEN_TABLET;
+    if (screenshot_chord_enabled &&
+        (starts_with(name, "Sunshine X-Box One (virtual) pad") ||
+         starts_with(name, "Sunshine Nintendo (virtual) pad") ||
+         (dev && libevdev_get_id_vendor(dev) == 0x045e &&
+          libevdev_has_event_code(dev, EV_KEY, BTN_SELECT) &&
+          libevdev_has_event_code(dev, EV_KEY, BTN_TR) &&
+          libevdev_has_event_code(dev, EV_KEY, BTN_MODE))))
+        return ROUTE_EVDEV_XBOX;
+    return ROUTE_NONE;
+}
+
 int libevdev_uinput_create_from_device(const struct libevdev *dev, int fd,
                                        struct libevdev_uinput **out) {
     static int (*real_create)(const struct libevdev *, int, struct libevdev_uinput **);
     if (!real_create) real_create = dlsym(RTLD_NEXT, "libevdev_uinput_create_from_device");
     if (!real_create) return -ENOSYS;
     int result = real_create(dev, fd, out);
-    if (!result && enabled && fd >= 0 && fd < MAXFD) {
+    int real_fd = (fd == LIBEVDEV_UINPUT_OPEN_MANAGED && out && *out)
+                      ? libevdev_uinput_get_fd(*out)
+                      : fd;
+    if (!result && enabled && real_fd >= 0 && real_fd < MAXFD) {
         const char *name = libevdev_get_name(dev);
         if (!name) return result;
-        int kind = !strcmp(name, "libvirtualhid Keyboard") ? ROUTE_KBD :
-                   !strcmp(name, "libvirtualhid Mouse") ? ROUTE_REL_MOUSE :
-                   !strcmp(name, "libvirtualhid Mouse (Absolute)") ? ROUTE_ABS_MOUSE :
-                   !strcmp(name, "libvirtualhid Touchscreen") ? ROUTE_TOUCHSCREEN :
-                   !strcmp(name, "libvirtualhid Pen Tablet") ? ROUTE_PEN_TABLET : ROUTE_NONE;
+        int kind = classify_uinput_device(dev, name);
+        if (kind == ROUTE_EVDEV_XBOX) {
+            pthread_mutex_lock(&mutex);
+            struct xbox_chord_state *s = alloc_xbox_slot_locked(real_fd);
+            s->is_evdev = 1;
+            ensure_chord_thread_locked();
+            atomic_store(&routes[real_fd], ROUTE_EVDEV_XBOX);
+            fprintf(stderr,
+                    "[gamescope-input] Gamepad screenshot/Guide helper active on %s (evdev fd=%d vendor=0x%04x product=0x%04x)\n",
+                    name, real_fd,
+                    (unsigned)libevdev_get_id_vendor(dev),
+                    (unsigned)libevdev_get_id_product(dev));
+            pthread_mutex_unlock(&mutex);
+            return result;
+        }
         if (kind == ROUTE_ABS_MOUSE || kind == ROUTE_PEN_TABLET) {
             const struct input_absinfo *x = libevdev_get_abs_info(dev, ABS_X);
             const struct input_absinfo *y = libevdev_get_abs_info(dev, ABS_Y);
-            absolute[fd] = (struct absolute_state){
+            absolute[real_fd] = (struct absolute_state){
                 .min_x = x ? x->minimum : 0, .max_x = x ? x->maximum : 65535,
                 .min_y = y ? y->minimum : 0, .max_y = y ? y->maximum : 65535,
                 .x = x ? x->value : 0, .y = y ? y->value : 0,
+                .primary_slot = -1,
             };
         } else if (kind == ROUTE_TOUCHSCREEN) {
             const struct input_absinfo *x = libevdev_get_abs_info(dev, ABS_MT_POSITION_X);
             const struct input_absinfo *y = libevdev_get_abs_info(dev, ABS_MT_POSITION_Y);
             if (!x) x = libevdev_get_abs_info(dev, ABS_X);
             if (!y) y = libevdev_get_abs_info(dev, ABS_Y);
-            absolute[fd] = (struct absolute_state){
+            absolute[real_fd] = (struct absolute_state){
                 .min_x = x ? x->minimum : 0, .max_x = x ? x->maximum : 65535,
                 .min_y = y ? y->minimum : 0, .max_y = y ? y->maximum : 65535,
                 .x = x ? x->value : 0, .y = y ? y->value : 0,
+                .primary_slot = -1,
             };
         } else if (kind) {
-            memset(&absolute[fd], 0, sizeof(absolute[fd]));
+            memset(&absolute[real_fd], 0, sizeof(absolute[real_fd]));
+            absolute[real_fd].primary_slot = -1;
         }
-        atomic_store(&routes[fd], kind);
-        if (kind) fprintf(stderr, "[gamescope-input] Routing %s to %s\n", name, getenv("DISPLAY"));
+        atomic_store(&routes[real_fd], kind);
+        if (kind) fprintf(stderr, "[gamescope-input] Routing %s (fd=%d) to %s\n", name, real_fd, getenv("DISPLAY"));
     }
     return result;
+}
+
+void libevdev_uinput_destroy(struct libevdev_uinput *uidev) {
+    static void (*real_destroy)(struct libevdev_uinput *);
+    if (!real_destroy) real_destroy = dlsym(RTLD_NEXT, "libevdev_uinput_destroy");
+    int fd = uidev ? libevdev_uinput_get_fd(uidev) : -1;
+    if (fd >= 0 && fd < MAXFD) {
+        unsigned char prev = atomic_exchange(&routes[fd], ROUTE_NONE);
+        if (prev == ROUTE_UHID_XBOX || prev == ROUTE_EVDEV_XBOX) {
+            pthread_mutex_lock(&mutex);
+            struct xbox_chord_state *s = find_xbox_slot_locked(fd);
+            if (s) {
+                reset_xbox_slot_locked(s, 1);
+                if (chord_cond_init) pthread_cond_signal(&chord_cond);
+            }
+            pthread_mutex_unlock(&mutex);
+        }
+    }
+    if (real_destroy) real_destroy(uidev);
 }
 
 static uint32_t current_generation(void) {
@@ -807,6 +883,11 @@ static void reset_xbox_slot_locked(struct xbox_chord_state *s, int deactivate) {
     s->phys_view = 0;
     s->phys_rb = 0;
     s->phys_guide = 0;
+    s->out_view = 0;
+    s->out_rb = 0;
+    s->out_guide = 0;
+    s->raw_other_mask = 0;
+    memset(s->raw_abs, 0, sizeof(s->raw_abs));
     s->view_pending = 0;
     s->chord_active = 0;
     s->suppress_view = 0;
@@ -821,6 +902,7 @@ static void reset_xbox_slot_locked(struct xbox_chord_state *s, int deactivate) {
     s->has_last_ev = 0;
     if (deactivate) {
         s->active = 0;
+        s->is_evdev = 0;
         s->fd = -1;
     }
 }
@@ -882,6 +964,296 @@ static void clamp_guide_stick_drift(struct uhid_event *ev) {
     }
 }
 
+static void write_evdev_raw(int fd, uint16_t type, uint16_t code, int32_t value) {
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    ev.code = code;
+    ev.value = value;
+    ssize_t wr = syscall(SYS_write, fd, &ev, sizeof(ev));
+    (void)wr;
+}
+
+static int evdev_set_btn(struct xbox_chord_state *s, uint16_t code, int *out_flag, int want) {
+    if (*out_flag == want) return 0;
+    *out_flag = want;
+    write_evdev_raw(s->fd, EV_KEY, code, want ? 1 : 0);
+    return 1;
+}
+
+static void evdev_zero_axes_for_guide(struct xbox_chord_state *s, int only_deadzone) {
+    static const uint16_t stick_codes[4] = {ABS_X, ABS_Y, ABS_RX, ABS_RY};
+    for (int i = 0; i < 4; ++i) {
+        int v = s->raw_abs[i];
+        if (!only_deadzone || (v >= -GUIDE_STICK_DEADZONE && v <= GUIDE_STICK_DEADZONE)) {
+            write_evdev_raw(s->fd, EV_ABS, stick_codes[i], 0);
+        }
+    }
+    if (!only_deadzone) {
+        write_evdev_raw(s->fd, EV_ABS, ABS_Z, 0);
+        write_evdev_raw(s->fd, EV_ABS, ABS_RZ, 0);
+        write_evdev_raw(s->fd, EV_ABS, ABS_HAT0X, 0);
+        write_evdev_raw(s->fd, EV_ABS, ABS_HAT0Y, 0);
+    }
+}
+
+static void evdev_emit_clean_guide(struct xbox_chord_state *s, int down) {
+    if (down) {
+        evdev_zero_axes_for_guide(s, 0);
+        evdev_set_btn(s, BTN_SELECT, &s->out_view, 0);
+        evdev_set_btn(s, BTN_TR, &s->out_rb, 0);
+        evdev_set_btn(s, BTN_MODE, &s->out_guide, 0);
+        write_evdev_raw(s->fd, EV_SYN, SYN_REPORT, 0);
+        evdev_set_btn(s, BTN_MODE, &s->out_guide, 1);
+        write_evdev_raw(s->fd, EV_SYN, SYN_REPORT, 0);
+    } else {
+        if (evdev_set_btn(s, BTN_MODE, &s->out_guide, 0)) {
+            write_evdev_raw(s->fd, EV_SYN, SYN_REPORT, 0);
+        }
+    }
+}
+
+static int evdev_other_btn_bit(uint16_t code) {
+    switch (code) {
+        case BTN_SOUTH: return 0;
+        case BTN_EAST: return 1;
+        case BTN_NORTH: return 2;
+        case BTN_WEST: return 3;
+        case BTN_TL: return 4;
+        case BTN_START: return 5;
+        case BTN_THUMBL: return 6;
+        case BTN_THUMBR: return 7;
+        default: return -1;
+    }
+}
+
+static int evdev_abs_index(uint16_t code) {
+    switch (code) {
+        case ABS_X: return 0;
+        case ABS_Y: return 1;
+        case ABS_RX: return 2;
+        case ABS_RY: return 3;
+        case ABS_Z: return 4;
+        case ABS_RZ: return 5;
+        default: return -1;
+    }
+}
+
+static void process_evdev_xbox_event(struct xbox_chord_state *s, const struct input_event *in_ev, uint64_t now_ns) {
+    if (in_ev->type == EV_ABS) {
+        int idx = evdev_abs_index(in_ev->code);
+        if (idx >= 0) s->raw_abs[idx] = in_ev->value;
+    }
+
+    if (s->synth_guide_due_ns != 0) {
+        if (in_ev->type == EV_KEY) {
+            int down = in_ev->value != 0;
+            if (in_ev->code == BTN_SELECT) {
+                s->phys_view = down;
+                if (!down) s->suppress_view = 0;
+            } else if (in_ev->code == BTN_TR) {
+                s->phys_rb = down;
+                if (!down) s->suppress_rb = 0;
+            } else if (in_ev->code == BTN_MODE) {
+                s->phys_guide = down;
+                if (!down) s->suppress_guide = 0;
+            } else {
+                int bit = evdev_other_btn_bit(in_ev->code);
+                if (bit >= 0) {
+                    if (down) s->raw_other_mask |= (uint16_t)(1u << bit);
+                    else s->raw_other_mask &= (uint16_t)~(1u << bit);
+                }
+            }
+        }
+        if (now_ns < s->synth_guide_due_ns) {
+            return;
+        }
+        s->synth_guide_due_ns = 0;
+        evdev_emit_clean_guide(s, 0);
+        if (in_ev->type == EV_KEY && in_ev->code == BTN_MODE) return;
+    }
+
+    if (in_ev->type == EV_KEY && in_ev->code == BTN_SELECT) {
+        int raw_view = in_ev->value != 0;
+        int view_rising = raw_view && !s->phys_view;
+        int view_falling = !raw_view && s->phys_view;
+        s->phys_view = raw_view;
+        if (view_rising) {
+            s->view_down_ns = now_ns;
+            s->last_long_view_up_ns = 0;
+        } else if (view_falling) {
+            if (!s->chord_active && !s->suppress_view && s->view_down_ns != 0 &&
+                (now_ns - s->view_down_ns >= SYNTH_GUIDE_MIN_VIEW_NS)) {
+                s->last_long_view_up_ns = now_ns;
+            } else {
+                s->last_long_view_up_ns = 0;
+            }
+            s->view_down_ns = 0;
+        }
+        if (!raw_view) s->suppress_view = 0;
+
+        if (!s->chord_active && raw_view && s->phys_rb && !s->suppress_view && !s->suppress_rb &&
+            view_rising && (now_ns - s->rb_down_ns <= RB_EARLY_SLOP_NS)) {
+            s->view_pending = 0;
+            s->view_flush_due_ns = 0;
+            s->tap_rel_due_ns = 0;
+            s->view_down_ns = 0;
+            s->last_long_view_up_ns = 0;
+            s->chord_active = 1;
+            s->suppress_view = 1;
+            s->suppress_rb = 1;
+            int ch = evdev_set_btn(s, BTN_TR, &s->out_rb, 0) |
+                     evdev_set_btn(s, BTN_SELECT, &s->out_view, 0);
+            if (ch) write_evdev_raw(s->fd, EV_SYN, SYN_REPORT, 0);
+            if (!s->f12_down) {
+                send_f12_key(1);
+                s->f12_down = 1;
+            }
+            return;
+        }
+        if (s->chord_active) {
+            if (!raw_view) {
+                s->chord_active = 0;
+                if (s->f12_down) {
+                    send_f12_key(0);
+                    s->f12_down = 0;
+                }
+            }
+            return;
+        }
+        if (view_rising) {
+            s->tap_rel_due_ns = 0;
+            if (s->phys_rb || s->raw_other_mask || s->phys_guide) {
+                s->view_pending = 0;
+                s->view_flush_due_ns = 0;
+                evdev_set_btn(s, BTN_SELECT, &s->out_view, 1);
+            } else {
+                s->view_pending = 1;
+                s->view_flush_due_ns = now_ns + VIEW_HOLD_FLUSH_NS;
+                if (chord_cond_init) pthread_cond_signal(&chord_cond);
+            }
+        } else if (view_falling) {
+            if (s->view_pending) {
+                s->view_pending = 0;
+                s->view_flush_due_ns = 0;
+                if (evdev_set_btn(s, BTN_SELECT, &s->out_view, 1))
+                    write_evdev_raw(s->fd, EV_SYN, SYN_REPORT, 0);
+                s->tap_rel_due_ns = now_ns + VIEW_TAP_HOLD_NS;
+                if (chord_cond_init) pthread_cond_signal(&chord_cond);
+            } else if (!s->tap_rel_due_ns) {
+                evdev_set_btn(s, BTN_SELECT, &s->out_view, 0);
+            }
+        }
+        return;
+    }
+
+    if (in_ev->type == EV_KEY && in_ev->code == BTN_TR) {
+        int raw_rb = in_ev->value != 0;
+        int rb_rising = raw_rb && !s->phys_rb;
+        s->phys_rb = raw_rb;
+        if (rb_rising) s->rb_down_ns = now_ns;
+        if (!raw_rb) s->suppress_rb = 0;
+
+        if (!s->chord_active && s->phys_view && raw_rb && !s->suppress_view && !s->suppress_rb &&
+            rb_rising && s->view_pending) {
+            s->view_pending = 0;
+            s->view_flush_due_ns = 0;
+            s->tap_rel_due_ns = 0;
+            s->view_down_ns = 0;
+            s->last_long_view_up_ns = 0;
+            s->chord_active = 1;
+            s->suppress_view = 1;
+            s->suppress_rb = 1;
+            if (!s->f12_down) {
+                send_f12_key(1);
+                s->f12_down = 1;
+            }
+            return;
+        }
+        if (s->chord_active) {
+            if (!raw_rb) {
+                s->chord_active = 0;
+                if (s->f12_down) {
+                    send_f12_key(0);
+                    s->f12_down = 0;
+                }
+            }
+            return;
+        }
+        if (!s->suppress_rb) {
+            evdev_set_btn(s, BTN_TR, &s->out_rb, raw_rb);
+        }
+        return;
+    }
+
+    if (in_ev->type == EV_KEY && in_ev->code == BTN_MODE) {
+        int raw_guide = in_ev->value != 0;
+        int guide_rising = raw_guide && !s->phys_guide;
+        s->phys_guide = raw_guide;
+        if (!raw_guide) s->suppress_guide = 0;
+
+        if (guide_rising && (s->chord_active || s->suppress_rb)) {
+            s->suppress_guide = 1;
+            return;
+        }
+        if (guide_rising && !s->chord_active && !s->suppress_rb &&
+            s->last_long_view_up_ns != 0 &&
+            (now_ns - s->last_long_view_up_ns <= SYNTH_GUIDE_WINDOW_NS)) {
+            s->last_long_view_up_ns = 0;
+            s->view_pending = 0;
+            s->view_flush_due_ns = 0;
+            s->tap_rel_due_ns = 0;
+            evdev_emit_clean_guide(s, 1);
+            s->synth_guide_due_ns = now_ns + SYNTH_GUIDE_HOLD_NS;
+            s->suppress_guide = 1;
+            if (chord_cond_init) pthread_cond_signal(&chord_cond);
+            fprintf(stderr, "[gamescope-input] Long-press View -> clean Steam Guide pulse (evdev)\n");
+            return;
+        }
+        if (!s->suppress_guide) {
+            if (raw_guide) {
+                if (s->view_pending) {
+                    s->view_pending = 0;
+                    s->view_flush_due_ns = 0;
+                }
+                evdev_zero_axes_for_guide(s, 1);
+                evdev_set_btn(s, BTN_MODE, &s->out_guide, 1);
+            } else {
+                evdev_set_btn(s, BTN_MODE, &s->out_guide, 0);
+            }
+        }
+        return;
+    }
+
+    if (in_ev->type == EV_KEY) {
+        int bit = evdev_other_btn_bit(in_ev->code);
+        if (bit >= 0) {
+            if (in_ev->value != 0) s->raw_other_mask |= (uint16_t)(1u << bit);
+            else s->raw_other_mask &= (uint16_t)~(1u << bit);
+            if (in_ev->value != 0 && s->view_pending) {
+                s->view_pending = 0;
+                s->view_flush_due_ns = 0;
+                evdev_set_btn(s, BTN_SELECT, &s->out_view, 1);
+            }
+        }
+        write_evdev_raw(s->fd, in_ev->type, in_ev->code, in_ev->value);
+        return;
+    }
+
+    if (in_ev->type == EV_ABS) {
+        int32_t val = in_ev->value;
+        int idx = evdev_abs_index(in_ev->code);
+        if (s->out_guide && idx >= 0 && idx < 4 &&
+            val >= -GUIDE_STICK_DEADZONE && val <= GUIDE_STICK_DEADZONE) {
+            val = 0;
+        }
+        write_evdev_raw(s->fd, in_ev->type, in_ev->code, val);
+        return;
+    }
+
+    write_evdev_raw(s->fd, in_ev->type, in_ev->code, in_ev->value);
+}
+
 static void *chord_timer_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&mutex);
@@ -891,15 +1263,20 @@ static void *chord_timer_main(void *arg) {
         for (int i = 0; i < MAX_XBOX_SLOTS; ++i) {
             struct xbox_chord_state *s = &xbox_slots[i];
             if (!s->active || s->fd < 0) continue;
-            if (atomic_load(&routes[s->fd]) != ROUTE_UHID_XBOX) continue;
+            unsigned char rkind = atomic_load(&routes[s->fd]);
+            if (rkind != ROUTE_UHID_XBOX && rkind != ROUTE_EVDEV_XBOX) continue;
             if (s->synth_guide_due_ns) {
                 if (now_ns >= s->synth_guide_due_ns) {
                     s->synth_guide_due_ns = 0;
-                    if (s->has_last_ev && !desktop_mode()) {
-                        struct uhid_event rel_ev = s->last_ev;
-                        set_clean_xbox_report(&rel_ev, 0x00u);
-                        ssize_t wr = syscall(SYS_write, s->fd, &rel_ev, sizeof(rel_ev));
-                        (void)wr;
+                    if (!desktop_mode()) {
+                        if (s->is_evdev) {
+                            evdev_emit_clean_guide(s, 0);
+                        } else if (s->has_last_ev) {
+                            struct uhid_event rel_ev = s->last_ev;
+                            set_clean_xbox_report(&rel_ev, 0x00u);
+                            ssize_t wr = syscall(SYS_write, s->fd, &rel_ev, sizeof(rel_ev));
+                            (void)wr;
+                        }
                     }
                 } else if (!next_due || s->synth_guide_due_ns < next_due) {
                     next_due = s->synth_guide_due_ns;
@@ -909,11 +1286,16 @@ static void *chord_timer_main(void *arg) {
                 if (now_ns >= s->view_flush_due_ns) {
                     s->view_pending = 0;
                     s->view_flush_due_ns = 0;
-                    if (!s->synth_guide_due_ns && s->has_last_ev && s->phys_view &&
+                    if (!s->synth_guide_due_ns && s->phys_view &&
                         !s->suppress_view && !desktop_mode()) {
-                        s->last_ev.u.input2.data[15] |= XBOX_B15_VIEW;
-                        ssize_t wr = syscall(SYS_write, s->fd, &s->last_ev, sizeof(s->last_ev));
-                        (void)wr;
+                        if (s->is_evdev) {
+                            if (evdev_set_btn(s, BTN_SELECT, &s->out_view, 1))
+                                write_evdev_raw(s->fd, EV_SYN, SYN_REPORT, 0);
+                        } else if (s->has_last_ev) {
+                            s->last_ev.u.input2.data[15] |= XBOX_B15_VIEW;
+                            ssize_t wr = syscall(SYS_write, s->fd, &s->last_ev, sizeof(s->last_ev));
+                            (void)wr;
+                        }
                     }
                 } else if (!next_due || s->view_flush_due_ns < next_due) {
                     next_due = s->view_flush_due_ns;
@@ -922,10 +1304,15 @@ static void *chord_timer_main(void *arg) {
             if (s->tap_rel_due_ns) {
                 if (now_ns >= s->tap_rel_due_ns) {
                     s->tap_rel_due_ns = 0;
-                    if (!s->synth_guide_due_ns && s->has_last_ev && !s->phys_view && !desktop_mode()) {
-                        s->last_ev.u.input2.data[15] &= (uint8_t)~XBOX_B15_VIEW;
-                        ssize_t wr = syscall(SYS_write, s->fd, &s->last_ev, sizeof(s->last_ev));
-                        (void)wr;
+                    if (!s->synth_guide_due_ns && !s->phys_view && !desktop_mode()) {
+                        if (s->is_evdev) {
+                            if (evdev_set_btn(s, BTN_SELECT, &s->out_view, 0))
+                                write_evdev_raw(s->fd, EV_SYN, SYN_REPORT, 0);
+                        } else if (s->has_last_ev) {
+                            s->last_ev.u.input2.data[15] &= (uint8_t)~XBOX_B15_VIEW;
+                            ssize_t wr = syscall(SYS_write, s->fd, &s->last_ev, sizeof(s->last_ev));
+                            (void)wr;
+                        }
                     }
                 } else if (!next_due || s->tap_rel_due_ns < next_due) {
                     next_due = s->tap_rel_due_ns;
@@ -1228,24 +1615,26 @@ static void event(unsigned char kind, int fd, const struct input_event *e, uint6
         } else if (kind == ROUTE_TOUCHSCREEN) {
             if (e->code == ABS_MT_SLOT) {
                 axis->slot = e->value;
-            } else if (axis->slot == 0 && e->code == ABS_MT_TRACKING_ID) {
+            } else if (e->code == ABS_MT_TRACKING_ID) {
                 if (e->value >= 0) {
-                    if (!axis->touch_down) {
+                    if (!axis->touch_down && !axis->pending_down) {
+                        axis->primary_slot = axis->slot;
                         axis->pending_down = 1;
                         axis->pending_up = 0;
                     }
-                } else {
+                } else if (axis->primary_slot == axis->slot || (axis->primary_slot < 0 && axis->slot == 0)) {
                     if (axis->touch_down) {
                         axis->pending_up = 1;
                         axis->pending_down = 0;
                     } else {
                         axis->pending_down = 0;
                     }
+                    axis->primary_slot = -1;
                 }
-            } else if ((e->code == ABS_MT_POSITION_X && axis->slot == 0) || e->code == ABS_X) {
+            } else if ((e->code == ABS_MT_POSITION_X && (axis->primary_slot < 0 || axis->slot == axis->primary_slot)) || e->code == ABS_X) {
                 axis->x = e->value;
                 axis->dirty = 1;
-            } else if ((e->code == ABS_MT_POSITION_Y && axis->slot == 0) || e->code == ABS_Y) {
+            } else if ((e->code == ABS_MT_POSITION_Y && (axis->primary_slot < 0 || axis->slot == axis->primary_slot)) || e->code == ABS_Y) {
                 axis->y = e->value;
                 axis->dirty = 1;
             }
@@ -1486,6 +1875,31 @@ ssize_t write(int fd, const void *buf, size_t count) {
         pthread_mutex_unlock(&mutex);
         return wr;
     }
+    if (kind == ROUTE_EVDEV_XBOX) {
+        if (!screenshot_chord_enabled || desktop_mode() || !buf || (count % sizeof(struct input_event)) != 0) {
+            if (desktop_mode()) {
+                pthread_mutex_lock(&mutex);
+                struct xbox_chord_state *s = find_xbox_slot_locked(fd);
+                if (s) reset_xbox_slot_locked(s, 0);
+                pthread_mutex_unlock(&mutex);
+            }
+            return syscall(SYS_write, fd, buf, count);
+        }
+        const struct input_event *events = buf;
+        size_t nevents = count / sizeof(*events);
+        pthread_mutex_lock(&mutex);
+        struct xbox_chord_state *s = find_xbox_slot_locked(fd);
+        if (!s) {
+            pthread_mutex_unlock(&mutex);
+            return syscall(SYS_write, fd, buf, count);
+        }
+        uint64_t now_ns = monotonic_ns();
+        for (size_t i = 0; i < nevents; ++i) {
+            process_evdev_xbox_event(s, &events[i], now_ns);
+        }
+        pthread_mutex_unlock(&mutex);
+        return (ssize_t)count;
+    }
     if (!kind || desktop_mode()) return syscall(SYS_write, fd, buf, count);
     if (count % sizeof(struct input_event)) { errno = EINVAL; return -1; }
 
@@ -1521,7 +1935,7 @@ ssize_t write(int fd, const void *buf, size_t count) {
 int close(int fd) {
     if (fd >= 0 && fd < MAXFD) {
         unsigned char prev = atomic_exchange(&routes[fd], ROUTE_NONE);
-        if (prev == ROUTE_UHID_XBOX) {
+        if (prev == ROUTE_UHID_XBOX || prev == ROUTE_EVDEV_XBOX) {
             pthread_mutex_lock(&mutex);
             struct xbox_chord_state *s = find_xbox_slot_locked(fd);
             if (s) {
