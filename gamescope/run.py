@@ -139,7 +139,19 @@ def main():
     (RUNTIME / 'desktop-env.json').chmod(0o600)
     backend = env.get('SUNSHINE_BACKEND', 'vibeshine').strip().lower()
     vibeshine_bin = ROOT.parent / 'vibeshine/bin/vibeshine'
-    server_bin = str(vibeshine_bin) if (backend == 'vibeshine' and vibeshine_bin.is_file()) else '/usr/bin/sunshine'
+    server_bin = '/usr/bin/sunshine'
+    if backend == 'vibeshine' and vibeshine_bin.is_file():
+        ldd = subprocess.run(['ldd', str(vibeshine_bin)], capture_output=True, text=True, check=False)
+        missing = [line.strip() for line in ldd.stdout.splitlines() if 'not found' in line]
+        if ldd.returncode == 0 and not missing:
+            server_bin = str(vibeshine_bin)
+        else:
+            print(
+                f'[run] Vibeshine missing shared libs ({", ".join(missing) or ldd.stderr.strip()}); '
+                f'run {ROOT / "build-vibeshine.sh"} to rebuild. Falling back to /usr/bin/sunshine.',
+                flush=True,
+            )
+            env['SUNSHINE_BACKEND'] = 'sunshine'
     imports = subprocess.run(['nm', '-D', server_bin], capture_output=True, text=True, check=True).stdout
     if 'libevdev_uinput_create_from_device' not in imports or ' write@' not in imports:
         raise RuntimeError(f'Streaming server ({server_bin}) input ABI changed; revalidate input isolation before use.')
