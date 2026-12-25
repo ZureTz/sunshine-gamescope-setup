@@ -28,9 +28,13 @@ BUSY_EXIT_CODE = 75
 # Installed utilities are not games. Runtimes and soundtrack packages are
 # excluded by name below; their manifests otherwise resemble game installs.
 UTILITIES = {'431960', '993090'}  # Wallpaper Engine, Lossless Scaling
-DESKTOP_NAME = '00 Desktop (KDE)'
-BIG_PICTURE_NAME = '01 Steam Big Picture'
-UTILITY_NAMES = {'Desktop (KDE)', 'Steam Big Picture', DESKTOP_NAME, BIG_PICTURE_NAME}
+DESKTOP_NAME = '98 Desktop (KDE)'
+BIG_PICTURE_NAME = '99 Steam Big Picture'
+UTILITY_NAMES = {
+    'Desktop (KDE)', 'Steam Big Picture',
+    '00 Desktop (KDE)', '01 Steam Big Picture',
+    DESKTOP_NAME, BIG_PICTURE_NAME,
+}
 
 
 def _library_steamapps_dirs(steam_root=STEAM):
@@ -48,8 +52,48 @@ def _library_steamapps_dirs(steam_root=STEAM):
     return sorted(dirs, key=str)
 
 
+def _localconfig_paths(steam_root=STEAM):
+    userdata = steam_root / 'userdata'
+    if not userdata.is_dir():
+        return []
+    paths = []
+    for entry in sorted(userdata.iterdir(), key=lambda p: p.name):
+        cfg = entry / 'config/localconfig.vdf'
+        if cfg.is_file():
+            paths.append(cfg)
+    return paths
+
+
+def _localconfig_last_played(steam_root=STEAM):
+    latest = {}
+    for cfg in _localconfig_paths(steam_root):
+        try:
+            data = vdf.loads(cfg.read_text(errors='replace'))
+        except Exception:
+            continue
+        apps = (
+            data.get('UserLocalConfigStore', {})
+            .get('Software', {})
+            .get('Valve', {})
+            .get('Steam', {})
+            .get('apps', {})
+        )
+        if not isinstance(apps, dict):
+            continue
+        for appid, info in apps.items():
+            if not isinstance(info, dict):
+                continue
+            try:
+                lp = max(0, int(info.get('LastPlayed', '0') or 0))
+            except (TypeError, ValueError):
+                continue
+            if lp > latest.get(appid, 0):
+                latest[appid] = lp
+    return latest
+
+
 def library_stat_signature(steam_root=STEAM, cache=None):
-    """Cheap stat-only snapshot of libraryfolders.vdf and appmanifest_*.acf files."""
+    """Cheap stat-only snapshot of libraryfolders.vdf, appmanifest_*.acf, and localconfig.vdf."""
     vdf_path = steam_root / 'steamapps/libraryfolders.vdf'
     vdf_st = vdf_path.stat()
     vdf_sig = (vdf_st.st_mtime_ns, vdf_st.st_size)
@@ -84,10 +128,18 @@ def library_stat_signature(steam_root=STEAM, cache=None):
             continue
         manifests.sort()
         entries.append((str(steamapps), True, dir_st.st_mtime_ns, tuple(manifests)))
-    return (vdf_sig, tuple(entries))
+    localconfigs = []
+    for cfg in _localconfig_paths(steam_root):
+        try:
+            st = cfg.stat()
+        except OSError:
+            continue
+        localconfigs.append((str(cfg), st.st_mtime_ns, st.st_size))
+    return (vdf_sig, tuple(entries), tuple(localconfigs))
 
 
 def installed_games(steam_root=STEAM):
+    lc_last_played = _localconfig_last_played(steam_root)
     games = {}
     for steamapps in _library_steamapps_dirs(steam_root):
         if not steamapps.is_dir():
@@ -103,7 +155,8 @@ def installed_games(steam_root=STEAM):
                 continue
             if not (steamapps / 'common' / app['installdir']).is_dir():
                 continue
-            games[appid] = {'name': name, 'last_played': max(0, int(app.get('LastPlayed', '0')))}
+            acf_lp = max(0, int(app.get('LastPlayed', '0') or 0))
+            games[appid] = {'name': name, 'last_played': max(acf_lp, lc_last_played.get(appid, 0))}
     return games
 
 
@@ -237,15 +290,15 @@ def managed(app):
 
 
 def utility_entries(apps):
-    # Moonlight Qt sorts client-side by name, irrespective of JSON list order.
-    # Stable prefixes keep these two utility entries above the game library.
-    desktop = next((dict(app) for app in apps if app.get('name') in ('Desktop (KDE)', DESKTOP_NAME)), {
+    # Moonlight Qt / Xbox sort client-side by name, irrespective of JSON list order.
+    # High numeric prefixes keep Desktop and Steam Big Picture at the end of the list.
+    desktop = next((dict(app) for app in apps if app.get('name') in ('Desktop (KDE)', '00 Desktop (KDE)', DESKTOP_NAME)), {
         'prep-cmd': [{'do': f'/usr/bin/python3 {ROOT}/capture-select.py desktop',
                       'undo': f'/usr/bin/python3 {ROOT}/capture-select.py gamescope'}],
         'image-path': 'desktop.png',
     })
     desktop['name'] = DESKTOP_NAME
-    steam = next((dict(app) for app in apps if app.get('name') in ('Steam Big Picture', BIG_PICTURE_NAME)), {
+    steam = next((dict(app) for app in apps if app.get('name') in ('Steam Big Picture', '01 Steam Big Picture', BIG_PICTURE_NAME)), {
         'prep-cmd': [
             {'do': f'/usr/bin/python3 {ROOT}/capture-select.py gamescope', 'undo': ''},
             {'do': f'/usr/bin/python3 {ROOT}/control.py start',
@@ -260,12 +313,12 @@ def utility_entries(apps):
     return [desktop, steam]
 
 
-def main(after_session=False, fail_if_busy=False):
+def main(after_session=False, fail_if_busy=False, assume_idle=False):
     # Serialize concurrent runs (e.g. background library watcher vs --after-session).
     lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        return _sync_locked(after_session=after_session, fail_if_busy=fail_if_busy)
+        return _sync_locked(after_session=after_session, fail_if_busy=fail_if_busy, assume_idle=assume_idle)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -273,11 +326,13 @@ def main(after_session=False, fail_if_busy=False):
             os.close(lock_fd)
 
 
-def _sync_locked(after_session=False, fail_if_busy=False):
+def _sync_locked(after_session=False, fail_if_busy=False, assume_idle=False):
     # Names are part of Sunshine's app IDs. Never change them during a live or
     # resumable session. The undo hook runs inside terminate(), after placebo
-    # becomes false; an HTTP query from that hook would deadlock the server.
-    if not after_session and session_busy():
+    # becomes false; an HTTP query from that hook (or from inside /applist)
+    # would deadlock the server.
+    skip_busy_check = after_session or assume_idle
+    if not skip_busy_check and session_busy():
         if not fail_if_busy:
             print('Recent sorting deferred until the current Moonlight app ends.', flush=True)
         return BUSY_EXIT_CODE if fail_if_busy else 0
@@ -287,13 +342,13 @@ def _sync_locked(after_session=False, fail_if_busy=False):
     names = collections.Counter(game['name'] for game in games.values())
     entries = []
     ordered = sorted(games.items(), key=lambda item: (-item[1]['last_played'], item[1]['name'].casefold(), int(item[0])))
-    # All games sort under 02, below utilities 00 and 01, even with 100+ games.
+    # All games sort under 01, ahead of utilities 98 and 99, even with 100+ games.
     width = max(2, len(str(len(games))))
     for rank, (appid, game) in enumerate(ordered, 1):
         name = game['name']
         title = name if names[name] == 1 else f'{name} ({appid})'
         entries.append(refresh_on_exit({
-            'name': f'02.{rank:0{width}d} {title}',
+            'name': f'01.{rank:0{width}d} {title}',
             'cmd': f'/usr/bin/python3 {ROOT}/watch-app.py {appid}',
             'auto-detach': False,
             'wait-all': False,
@@ -306,7 +361,7 @@ def _sync_locked(after_session=False, fail_if_busy=False):
             'image-path': cover(appid),
         }))
     utilities = [refresh_on_exit(app) for app in utility_entries(config['apps'])]
-    config['apps'] = utilities + entries + [app for app in config['apps'] if not managed(app)]
+    config['apps'] = entries + [app for app in config['apps'] if not managed(app)] + utilities
     if config != json.loads(original):
         fd, temp = tempfile.mkstemp(prefix='.direct-games-', dir=APPS.parent)
         try:
@@ -318,7 +373,7 @@ def _sync_locked(after_session=False, fail_if_busy=False):
             os.chmod(temp, APPS.stat().st_mode & 0o777)
             if APPS.read_bytes() != original:
                 raise RuntimeError('Sunshine apps changed during synchronization; retry without overwriting them.')
-            if not after_session and session_busy():
+            if not skip_busy_check and session_busy():
                 if not fail_if_busy:
                     print('Recent sorting deferred: a Moonlight app started during synchronization.', flush=True)
                 return BUSY_EXIT_CODE if fail_if_busy else 0
@@ -354,7 +409,9 @@ if __name__ == '__main__':
                         help='Internal Sunshine undo hook; the app is being terminated.')
     parser.add_argument('--fail-if-busy', action='store_true',
                         help='Exit with code 75 when deferred by an active Moonlight session.')
+    parser.add_argument('--assume-idle', action='store_true',
+                        help='Skip HTTP /serverinfo busy check when caller already verified idle state.')
     args = parser.parse_args()
     if args.after_session and not os.environ.get('SUNSHINE_APP_ID'):
         parser.error('--after-session is reserved for Sunshine undo commands')
-    raise SystemExit(main(after_session=args.after_session, fail_if_busy=args.fail_if_busy))
+    raise SystemExit(main(after_session=args.after_session, fail_if_busy=args.fail_if_busy, assume_idle=args.assume_idle))

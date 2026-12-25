@@ -14,15 +14,15 @@ library_sync = None
 sup_path = RUNTIME / 'supervisor.sock'
 
 
-def load_library_sync(initial_synced):
+def load_library_sync(initial_synced, assume_idle=False):
     try:
         spec = importlib.util.spec_from_file_location('sync_games_mod', ROOT / 'sync-games.py')
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        return mod.OnDemandLibrarySync(
-            ['/usr/bin/python3', str(ROOT / 'sync-games.py'), '--fail-if-busy'],
-            initial_synced=initial_synced,
-        )
+        cmd = ['/usr/bin/python3', str(ROOT / 'sync-games.py'), '--fail-if-busy']
+        if assume_idle:
+            cmd.append('--assume-idle')
+        return mod.OnDemandLibrarySync(cmd, initial_synced=initial_synced)
     except Exception as error:
         print('Could not initialize on-demand Steam library sync:', type(error).__name__, error, flush=True)
         return None
@@ -131,7 +131,6 @@ def main():
         initial_synced = True
     except (OSError, subprocess.SubprocessError) as error:
         print('Could not refresh game entries; using the saved Sunshine list:', type(error).__name__, flush=True)
-    library_sync = load_library_sync(initial_synced=initial_synced)
     env = os.environ.copy()
     for k in ('LD_PRELOAD', 'MANGOHUD', 'MANGOHUD_CONFIG', 'MANGOHUD_CONFIGFILE', '__EGL_VENDOR_LIBRARY_FILENAMES'):
         env.pop(k, None)
@@ -152,6 +151,7 @@ def main():
                 flush=True,
             )
             env['SUNSHINE_BACKEND'] = 'sunshine'
+    library_sync = load_library_sync(initial_synced=initial_synced, assume_idle=(server_bin == str(vibeshine_bin)))
     imports = subprocess.run(['nm', '-D', server_bin], capture_output=True, text=True, check=True).stdout
     if 'libevdev_uinput_create_from_device' not in imports or ' write@' not in imports:
         raise RuntimeError(f'Streaming server ({server_bin}) input ABI changed; revalidate input isolation before use.')
