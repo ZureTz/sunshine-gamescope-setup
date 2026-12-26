@@ -39,7 +39,8 @@ def snapshot(scope):
             argv = (path / 'cmdline').read_bytes().split(b'\0')
             if (path / 'comm').read_text().strip() == 'reaper' and b'SteamLaunch' in argv:
                 appids.extend(arg[6:] for arg in argv if arg.startswith(b'AppId='))
-            game = marked and any(value.isdigit() and int(value) > 0 for value in appids)
+            standalone = env.get(b'SUNSHINE_GAMESCOPE_STANDALONE') == b'1'
+            game = marked and (standalone or any(value.isdigit() and int(value) > 0 for value in appids))
             # Never include the shared Steam client itself as a game root.
             if (path / 'comm').read_text().strip() in ('steam', 'steamwebhelper'):
                 game = False

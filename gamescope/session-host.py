@@ -22,6 +22,7 @@ desktop_unit = None
 restore_desktop = False
 stopping = False
 DIALOG_APPID = 770
+STANDALONE_APPID = 771
 # Linux /proc/<pid>/comm truncates to 15 chars ('srt-client-container' -> 'srt-client-cont').
 CONTAINER_COMMS = ('srt-client-cont', 'srt-client-container', 'srt-bwrap', 'pv-adverb')
 
@@ -132,8 +133,24 @@ def running_game_appids():
         except OSError: pass
     return appids
 
+def running_standalone_processes():
+    found = []
+    for p in Path('/proc').iterdir():
+        if not p.name.isdigit(): continue
+        try:
+            if p.stat().st_uid != os.getuid(): continue
+            stat_text = (p / 'stat').read_text()
+            if stat_text.rsplit(')', 1)[1].split()[0] == 'Z':
+                continue
+            raw_env = (p / 'environ').read_bytes().split(b'\0')
+            if b'SUNSHINE_GAMESCOPE=1' in raw_env and b'SUNSHINE_GAMESCOPE_STANDALONE=1' in raw_env:
+                found.append(int(p.name))
+        except (OSError, IndexError, ValueError):
+            pass
+    return found
+
 def running_games():
-    return bool(running_game_appids())
+    return bool(running_game_appids()) or bool(running_standalone_processes())
 
 @contextmanager
 def desktop_rendering_for_shutdown(processes):
@@ -266,6 +283,9 @@ def steam_client_env(mode, direct=False):
     env['SDL_VIDEODRIVER'] = 'x11'
     env['QT_QPA_PLATFORM'] = 'xcb'
     for key in (
+        'DBUS_SESSION_BUS_ADDRESS',
+        'DBUS_SESSION_BUS_PID',
+        'DBUS_SESSION_BUS_WINDOWID',
         'GAMESCOPE_WAYLAND_DISPLAY',
         'GAMESCOPE_LIMITER_FILE',
         'WAYLAND_DISPLAY',
@@ -324,7 +344,13 @@ def start_steam(appid=None):
     reap_steam_child()
     for attempt in range(2):
         with (ROOT/'steam.log').open('a') as log:
-            steam_child = subprocess.Popen([str(Path.home()/'.local/bin/steam-gaming'), *arguments], env=env, stdout=log, stderr=subprocess.STDOUT)
+            # Isolate headless Steam and games on a private session D-Bus so
+            # Steam/SDL/Proton ScreenSaver Inhibit & SimulateUserActivity calls
+            # cannot wake or keep the host KDE laptop display on.
+            steam_child = subprocess.Popen(
+                ['/usr/bin/dbus-run-session', '--', str(Path.home()/'.local/bin/steam-gaming'), *arguments],
+                env=env, stdout=log, stderr=subprocess.STDOUT,
+            )
         deadline = time.monotonic() + 25
         stable_master = None
         stable_since = 0.0
@@ -357,6 +383,66 @@ def start_steam(appid=None):
             continue
     if restore_desktop and not steam_processes(): launch_desktop()
     raise RuntimeError('Steam failed to start in Gamescope. See gamescope/steam.log.')
+
+def tag_standalone_windows():
+    """Promote non-Steam standalone app windows inside headless Gamescope."""
+    if steam_mode != 'standalone':
+        return
+    atom_steam_game = d.intern_atom('STEAM_GAME')
+    changed = False
+    try:
+        children = screen.root.query_tree().children
+    except Exception:
+        return
+    for w in children:
+        if w.id == window.id:
+            continue
+        try:
+            attr = w.get_attributes()
+            if attr.map_state != X.IsViewable or attr.override_redirect:
+                continue
+            prop = w.get_full_property(atom_steam_game, Xatom.CARDINAL)
+            if prop and prop.value and prop.value[0] == STANDALONE_APPID:
+                continue
+            geom = w.get_geometry()
+            if geom.width <= 200 or geom.height <= 150:
+                continue
+            w.change_property(atom_steam_game, Xatom.CARDINAL, 32, [STANDALONE_APPID])
+            changed = True
+        except Exception:
+            continue
+    if changed:
+        d.flush()
+
+def start_standalone():
+    global steam_mode
+    if running_game_appids():
+        raise RuntimeError('A Steam game is running. Exit it before launching a standalone game.')
+    # Close idle headless Gamescope Steam if present, without touching desktop Steam.
+    if any(inside for _, inside in steam_processes()):
+        shutdown_steam()
+    steam_mode = 'standalone'
+    show_idle()
+    screen.root.change_property(
+        d.intern_atom('GAMESCOPECTRL_BASELAYER_APPID'),
+        Xatom.CARDINAL,
+        32,
+        [STANDALONE_APPID, 769],
+    )
+    d.flush()
+    tag_standalone_windows()
+    return f'Gamescope standalone mode ready at {screen.width_in_pixels}x{screen.height_in_pixels}, {CURRENT_HZ} Hz.'
+
+def stop_standalone(force_games=False):
+    global steam_mode
+    if force_games:
+        count = terminate_streaming_games()
+        if count:
+            print(f'Moonlight ended standalone app: terminated {count} game processes.', flush=True)
+    if steam_mode == 'standalone':
+        steam_mode = None
+    show_idle()
+    return 'Gamescope standalone session ended.'
 
 def stop_steam(force_games=False):
     global restore_desktop, steam_mode
@@ -428,8 +514,11 @@ try:
                     saw_map = True
             if saw_map:
                 tag_direct_dialogs()
+                tag_standalone_windows()
         elif steam_mode == 'direct':
             tag_direct_dialogs()
+        elif steam_mode == 'standalone':
+            tag_standalone_windows()
         if server in ready:
             conn, _ = server.accept()
             with conn:
@@ -440,6 +529,8 @@ try:
                     command = request['command']
                     if command == 'start': message = start_steam()
                     elif command == 'start-app': message = start_steam(validate_appid(request.get('appid')))
+                    elif command == 'start-standalone': message = start_standalone()
+                    elif command == 'stop-standalone': message = stop_standalone(force_games=True)
                     elif command == 'stop': message = stop_steam()
                     elif command == 'end-stream': message = stop_steam(force_games=True)
                     elif command == 'prepare-respawn': message = prepare_respawn()

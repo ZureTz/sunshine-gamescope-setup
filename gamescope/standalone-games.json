@@ -1,0 +1,11 @@
+[
+  {
+    "id": "mc-26.4.1",
+    "name": "Minecraft 26.4.1",
+    "cmd": [
+      "/home/zuretz/.local/bin/mc-26.4.1"
+    ],
+    "prism_instance_cfg": "/run/media/zuretz/Secondary/Minecraft/instances/Beijing-Survival-26.4.1/instance.cfg",
+    "image_path": "/home/zuretz/.local/share/sunshine-setup/gamescope/game-covers/mc-26.4.1.png"
+  }
+]

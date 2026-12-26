@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parent
 STEAM = Path.home() / '.local/share/Steam'
 APPS = Path.home() / '.config/sunshine/apps.json'
 MIRROR_APPS = Path.home() / '.config/vibeshine/apps.json'
+STANDALONE_GAMES_FILE = ROOT / 'standalone-games.json'
 LOCK_FILE = ROOT / '.sync-games.lock'
 BUSY_EXIT_CODE = 75
 # Installed utilities are not games. Runtimes and soundtrack packages are
@@ -92,7 +94,59 @@ def _localconfig_last_played(steam_root=STEAM):
     return latest
 
 
-def library_stat_signature(steam_root=STEAM, cache=None):
+def _prism_last_played(cfg_path):
+    try:
+        for line in Path(cfg_path).read_text(errors='replace').splitlines():
+            if line.startswith('lastLaunchTime='):
+                raw = int(line.split('=', 1)[1].strip() or 0)
+                return max(0, raw // 1000 if raw > 10_000_000_000 else raw)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def standalone_games(config_file=STANDALONE_GAMES_FILE):
+    path = Path(config_file)
+    if not path.is_file():
+        return {}
+    try:
+        items = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(items, list):
+        return {}
+    games = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        gid = str(item.get('id', '')).strip()
+        name = str(item.get('name', '')).strip()
+        cmd = item.get('cmd')
+        if isinstance(cmd, str):
+            cmd = [cmd]
+        if not gid or not name or not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+            continue
+        if not Path(cmd[0]).is_file():
+            continue
+        cfg = item.get('prism_instance_cfg')
+        if cfg and not Path(cfg).is_file():
+            continue
+        last_played = _prism_last_played(cfg) if cfg else 0
+        image_path = str(item.get('image_path', '')).strip()
+        if not image_path or not Path(image_path).is_file():
+            image_path = 'desktop.png'
+        games[f'standalone:{gid}'] = {
+            'kind': 'standalone',
+            'id': gid,
+            'name': name,
+            'cmd': cmd,
+            'last_played': last_played,
+            'image_path': image_path,
+        }
+    return games
+
+
+def library_stat_signature(steam_root=STEAM, cache=None, standalone_file=STANDALONE_GAMES_FILE):
     """Cheap stat-only snapshot of libraryfolders.vdf, appmanifest_*.acf, and localconfig.vdf."""
     vdf_path = steam_root / 'steamapps/libraryfolders.vdf'
     vdf_st = vdf_path.stat()
@@ -135,7 +189,24 @@ def library_stat_signature(steam_root=STEAM, cache=None):
         except OSError:
             continue
         localconfigs.append((str(cfg), st.st_mtime_ns, st.st_size))
-    return (vdf_sig, tuple(entries), tuple(localconfigs))
+    standalone_stats = []
+    sf = Path(standalone_file)
+    try:
+        st = sf.stat()
+        standalone_stats.append((str(sf), st.st_mtime_ns, st.st_size))
+        items = json.loads(sf.read_text())
+        if isinstance(items, list):
+            for item in items:
+                cfg = item.get('prism_instance_cfg') if isinstance(item, dict) else None
+                if cfg:
+                    try:
+                        cst = Path(cfg).stat()
+                        standalone_stats.append((str(cfg), cst.st_mtime_ns, cst.st_size))
+                    except OSError:
+                        standalone_stats.append((str(cfg), -1, -1))
+    except (OSError, ValueError):
+        pass
+    return (vdf_sig, tuple(entries), tuple(localconfigs), tuple(standalone_stats))
 
 
 def installed_games(steam_root=STEAM):
@@ -160,9 +231,12 @@ def installed_games(steam_root=STEAM):
     return games
 
 
-def installed_games_signature(steam_root=STEAM):
+def installed_games_signature(steam_root=STEAM, standalone_file=STANDALONE_GAMES_FILE):
     games = installed_games(steam_root=steam_root)
-    return tuple(sorted((appid, game['name'], game['last_played']) for appid, game in games.items()))
+    extra = standalone_games(config_file=standalone_file)
+    all_items = [(appid, game['name'], game['last_played']) for appid, game in games.items()]
+    all_items.extend((key, game['name'], game['last_played'], tuple(game['cmd'])) for key, game in extra.items())
+    return tuple(sorted(all_items))
 
 
 class OnDemandLibrarySync:
@@ -285,8 +359,12 @@ def cover(appid):
 def managed(app):
     if app.get('name') in UTILITY_NAMES:
         return True
-    pattern = re.escape(f'/usr/bin/python3 {ROOT}/control.py start-app ') + r'[0-9]+'
-    return any(re.fullmatch(pattern, command.get('do', '')) for command in app.get('prep-cmd', []))
+    steam_pattern = re.escape(f'/usr/bin/python3 {ROOT}/control.py start-app ') + r'[0-9]+'
+    standalone_cmd = f'/usr/bin/python3 {ROOT}/control.py start-standalone'
+    return any(
+        re.fullmatch(steam_pattern, command.get('do', '')) or command.get('do', '') == standalone_cmd
+        for command in app.get('prep-cmd', [])
+    )
 
 
 def utility_entries(apps):
@@ -337,29 +415,50 @@ def _sync_locked(after_session=False, fail_if_busy=False, assume_idle=False):
             print('Recent sorting deferred until the current Moonlight app ends.', flush=True)
         return BUSY_EXIT_CODE if fail_if_busy else 0
     games = installed_games()
+    extra = standalone_games()
+    all_games = {key: dict(val, kind='steam', sort_id=int(key)) for key, val in games.items()}
+    for key, val in extra.items():
+        all_games[key] = dict(val, sort_id=0)
     original = APPS.read_bytes()
     config = json.loads(original)
-    names = collections.Counter(game['name'] for game in games.values())
+    names = collections.Counter(game['name'] for game in all_games.values())
     entries = []
-    ordered = sorted(games.items(), key=lambda item: (-item[1]['last_played'], item[1]['name'].casefold(), int(item[0])))
+    ordered = sorted(all_games.items(), key=lambda item: (-item[1]['last_played'], item[1]['name'].casefold(), item[1]['sort_id'], item[0]))
     # All games sort under 01, ahead of utilities 98 and 99, even with 100+ games.
-    width = max(2, len(str(len(games))))
-    for rank, (appid, game) in enumerate(ordered, 1):
+    width = max(2, len(str(len(all_games))))
+    for rank, (key, game) in enumerate(ordered, 1):
         name = game['name']
-        title = name if names[name] == 1 else f'{name} ({appid})'
-        entries.append(refresh_on_exit({
-            'name': f'01.{rank:0{width}d} {title}',
-            'cmd': f'/usr/bin/python3 {ROOT}/watch-app.py {appid}',
-            'auto-detach': False,
-            'wait-all': False,
-            'exit-timeout': 0,
-            'prep-cmd': [
-                {'do': f'/usr/bin/python3 {ROOT}/capture-select.py gamescope', 'undo': ''},
-                {'do': f'/usr/bin/python3 {ROOT}/control.py start-app {appid}',
-                 'undo': f'/usr/bin/python3 {ROOT}/control.py end-stream'},
-            ],
-            'image-path': cover(appid),
-        }))
+        if game['kind'] == 'standalone':
+            title = name if names[name] == 1 else f"{name} ({game['id']})"
+            entries.append(refresh_on_exit({
+                'name': f'01.{rank:0{width}d} {title}',
+                'cmd': f'/usr/bin/python3 {ROOT}/launch-standalone.py ' + shlex.join(game['cmd']),
+                'auto-detach': False,
+                'wait-all': False,
+                'exit-timeout': 0,
+                'prep-cmd': [
+                    {'do': f'/usr/bin/python3 {ROOT}/capture-select.py gamescope', 'undo': ''},
+                    {'do': f'/usr/bin/python3 {ROOT}/control.py start-standalone',
+                     'undo': f'/usr/bin/python3 {ROOT}/control.py stop-standalone'},
+                ],
+                'image-path': game['image_path'],
+            }))
+        else:
+            appid = key
+            title = name if names[name] == 1 else f'{name} ({appid})'
+            entries.append(refresh_on_exit({
+                'name': f'01.{rank:0{width}d} {title}',
+                'cmd': f'/usr/bin/python3 {ROOT}/watch-app.py {appid}',
+                'auto-detach': False,
+                'wait-all': False,
+                'exit-timeout': 0,
+                'prep-cmd': [
+                    {'do': f'/usr/bin/python3 {ROOT}/capture-select.py gamescope', 'undo': ''},
+                    {'do': f'/usr/bin/python3 {ROOT}/control.py start-app {appid}',
+                     'undo': f'/usr/bin/python3 {ROOT}/control.py end-stream'},
+                ],
+                'image-path': cover(appid),
+            }))
     utilities = [refresh_on_exit(app) for app in utility_entries(config['apps'])]
     config['apps'] = entries + [app for app in config['apps'] if not managed(app)] + utilities
     if config != json.loads(original):

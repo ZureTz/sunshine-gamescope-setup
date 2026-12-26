@@ -5,7 +5,7 @@ from pathlib import Path
 from stream_fps import normalize_fps, normalize_fps_limit
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('command', nargs='?', default='status', choices=('status', 'start', 'start-app', 'stop', 'end-stream', 'set-fps'))
+parser.add_argument('command', nargs='?', default='status', choices=('status', 'start', 'start-app', 'start-standalone', 'stop-standalone', 'stop', 'end-stream', 'set-fps'))
 parser.add_argument('target', nargs='?')
 parser.add_argument('--fps', default=None)
 args = parser.parse_args()
@@ -41,7 +41,7 @@ if args.command == 'start-app':
 elif args.target is not None:
     parser.error(f'{args.command} takes no positional argument')
 
-if args.command in ('start', 'start-app'):
+if args.command in ('start', 'start-app', 'start-standalone'):
     raw_fps = args.fps if args.fps is not None else os.environ.get('SUNSHINE_CLIENT_FPS')
     requested_fps = normalize_fps(raw_fps)
     requested_limit = normalize_fps_limit(raw_fps)
