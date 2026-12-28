@@ -1,0 +1,911 @@
+diff --git a/src/platform/linux/pipewire.cpp b/src/platform/linux/pipewire.cpp
+index a6ac350..bc219ab 100644
+--- a/src/platform/linux/pipewire.cpp
++++ b/src/platform/linux/pipewire.cpp
+@@ -90,6 +90,12 @@ namespace pipewire {
+     std::condition_variable frame_cv;
+     size_t local_stride = 0;
+     bool frame_ready = false;
++    bool mem_frame_valid = false;
++    std::chrono::steady_clock::time_point mem_timestamp {};
++    std::optional<uint64_t> mem_seq;
++    std::optional<uint64_t> mem_pts;
++    std::optional<uint32_t> mem_pw_flags;
++    std::optional<bool> mem_pw_damage;
+     // Two distinct memory pools
+     std::vector<uint8_t> buffer_a;
+     std::vector<uint8_t> buffer_b;
+@@ -124,10 +130,6 @@ namespace pipewire {
+         return;
+       }
+       BOOST_LOG(debug) << "[pipewire] Destroying pipewire_t"sv;
+-      if (loop) {
+-        BOOST_LOG(debug) << "[pipewire] Stop PW thread loop"sv;
+-        pw_thread_loop_stop(loop);
+-      }
+       try {
+         cleanup_stream();
+       } catch (const std::exception &e) {
+@@ -221,15 +223,21 @@ namespace pipewire {
+       if (loop && stream_data.stream) {
+         pw_thread_loop_lock(loop);
+ 
+-        // 1. Lock the frame mutex to stop fill_img
++        // 1. Lock the frame mutex to stop fill_img and detach any held buffer
+         BOOST_LOG(debug) << "[pipewire] Stop fill_img"sv;
++        struct pw_buffer *pending_buffer = nullptr;
+         {
+           std::scoped_lock lock(stream_data.frame_mutex);
+           stream_data.frame_ready = false;
++          stream_data.mem_frame_valid = false;
++          pending_buffer = stream_data.current_buffer;
+           stream_data.current_buffer = nullptr;
+         }
+ 
+         if (stream_data.stream) {
++          if (pending_buffer) {
++            pw_stream_queue_buffer(stream_data.stream, pending_buffer);
++          }
+           BOOST_LOG(debug) << "[pipewire] Disconnect stream"sv;
+           pw_stream_disconnect(stream_data.stream);
+           BOOST_LOG(debug) << "[pipewire] Destroy stream"sv;
+@@ -370,24 +378,34 @@ namespace pipewire {
+         return;
+       }
+ 
+-      if (!stream_data.current_buffer) {
+-        img->data = nullptr;
+-        pw_thread_loop_unlock(loop);
+-        return;
+-      }
+-
+-      struct spa_buffer *buf = stream_data.current_buffer->buffer;
+-      if (buf->datas[0].chunk->size != 0) {
+-        auto *img_descriptor = static_cast<egl::img_descriptor_t *>(img);
+-        fill_img_metadata(img_descriptor, buf);
+-        if (buf->datas[0].type == SPA_DATA_DmaBuf) {
+-          fill_img_dmabuf(img_descriptor, buf, stream_data);
+-        } else {
+-          auto *owned_image = static_cast<image_t *>(img);
+-          owned_image->pixels.swap(*stream_data.front_buffer);
+-          img->data = owned_image->pixels.data();
+-          img->row_pitch = stream_data.local_stride;
++      if (stream_data.current_buffer) {
++        struct spa_buffer *buf = stream_data.current_buffer->buffer;
++        if (buf->datas[0].chunk->size != 0) {
++          auto *img_descriptor = static_cast<egl::img_descriptor_t *>(img);
++          fill_img_metadata(img_descriptor, buf);
++          if (buf->datas[0].type == SPA_DATA_DmaBuf) {
++            fill_img_dmabuf(img_descriptor, buf, stream_data);
++          } else {
++            auto *owned_image = static_cast<image_t *>(img);
++            owned_image->pixels.swap(*stream_data.front_buffer);
++            img->data = owned_image->pixels.data();
++            img->row_pitch = stream_data.local_stride;
++          }
+         }
++      } else if (stream_data.mem_frame_valid) {
++        auto *img_descriptor = static_cast<egl::img_descriptor_t *>(img);
++        img_descriptor->frame_timestamp = stream_data.mem_timestamp;
++        img_descriptor->seq = stream_data.mem_seq;
++        img_descriptor->pts = stream_data.mem_pts;
++        img_descriptor->pw_flags = stream_data.mem_pw_flags;
++        img_descriptor->pw_damage = stream_data.mem_pw_damage;
++        auto *owned_image = static_cast<image_t *>(img);
++        owned_image->pixels.swap(*stream_data.front_buffer);
++        img->data = owned_image->pixels.data();
++        img->row_pitch = stream_data.local_stride;
++        stream_data.mem_frame_valid = false;
++      } else {
++        img->data = nullptr;
+       }
+ 
+       pw_thread_loop_unlock(loop);
+@@ -496,15 +514,21 @@ namespace pipewire {
+       switch (state) {
+         case PW_STREAM_STATE_PAUSED:
+           if (d->shared && old == PW_STREAM_STATE_STREAMING && !d->shared->initializing.load()) {
++            struct pw_buffer *pending = nullptr;
+             {
+               std::scoped_lock lock(d->frame_mutex);
+               d->frame_ready = false;
++              d->mem_frame_valid = false;
++              pending = d->current_buffer;
+               d->current_buffer = nullptr;
+               d->shared->stream_dead.store(true);
+               d->shared->current_state = state;
+               d->shared->previous_state = old;
+               d->shared->err_msg = "";
+             }
++            if (pending && d->stream) {
++              pw_stream_queue_buffer(d->stream, pending);
++            }
+             d->frame_cv.notify_all();
+           }
+           break;
+@@ -576,20 +600,47 @@ namespace pipewire {
+         }
+         std::memcpy(d->back_buffer->data(), static_cast<const uint8_t *>(data.data) + offset, size);
+ 
++        // Extract frame metadata now and return the PipeWire buffer immediately
++        // so the producer's limited buffer pool is never pinned between frames.
++        const auto timestamp = std::chrono::steady_clock::now();
++        std::optional<uint64_t> seq;
++        std::optional<uint64_t> pts;
++        if (auto *h = static_cast<struct spa_meta_header *>(
++              spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(struct spa_meta_header)))) {
++          seq = h->seq;
++          pts = static_cast<uint64_t>(h->pts);
++        }
++        const uint32_t pw_flags = data.chunk->flags;
++        auto *damage = static_cast<struct spa_meta_region *>(
++          spa_buffer_find_meta_data(b->buffer, SPA_META_VideoDamage, sizeof(struct spa_meta_region)));
++        const std::optional<bool> pw_damage =
++          (damage && damage->region.size.width > 0 && damage->region.size.height > 0) ?
++            std::optional<bool>(true) :
++            std::nullopt;
++        const size_t stride = data.chunk->stride;
++
++        pw_stream_queue_buffer(d->stream, b);
++
++        struct pw_buffer *old_buffer = nullptr;
+         {
+           // Lock only for the pointer swap and state update
+           std::scoped_lock lock(d->frame_mutex);
+-          if (d->current_buffer) {
+-            pw_stream_queue_buffer(d->stream, d->current_buffer);
+-          }
++          old_buffer = d->current_buffer;
++          d->current_buffer = nullptr;
+           std::swap(d->front_buffer, d->back_buffer);
+ 
+-          d->local_stride = b->buffer->datas[0].chunk->stride;
++          d->local_stride = stride;
++          d->mem_timestamp = timestamp;
++          d->mem_seq = seq;
++          d->mem_pts = pts;
++          d->mem_pw_flags = pw_flags;
++          d->mem_pw_damage = pw_damage;
++          d->mem_frame_valid = true;
+           d->frame_ready = true;
+-          d->current_buffer = b;
+         }
+-
+-        // Keep the producer's metadata valid until this frame is replaced.
++        if (old_buffer) {
++          pw_stream_queue_buffer(d->stream, old_buffer);
++        }
+       } else {
+         pw_stream_queue_buffer(d->stream, b);
+         return;
+@@ -601,7 +652,12 @@ namespace pipewire {
+     static void on_param_changed(void *user_data, uint32_t id, const struct spa_pod *param) {
+       const auto d = static_cast<struct stream_data_t *>(user_data);
+ 
+-      d->current_buffer = nullptr;
++      {
++        std::scoped_lock lock(d->frame_mutex);
++        d->current_buffer = nullptr;
++        d->mem_frame_valid = false;
++        d->frame_ready = false;
++      }
+ 
+       if (param == nullptr || id != SPA_PARAM_Format) {
+         return;
+diff --git a/src/platform/linux/pyrowave_core.cpp b/src/platform/linux/pyrowave_core.cpp
+index e692aea..169e287 100644
+--- a/src/platform/linux/pyrowave_core.cpp
++++ b/src/platform/linux/pyrowave_core.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <cstddef>
+ #include <cstring>
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
+@@ -70,7 +71,15 @@ namespace pyrowave::linux_gpu {
+       std::array<int, 2> output;
+       int subsampled, invert_y, use_lut, transfer, output_hdr, truehdr_stage;
+       float white_nits;
++      int nis_enable;
++      float nis_strength_min;
++      float nis_strength_scale;
++      float nis_limit_min;
++      float nis_limit_scale;
+     };
++    static_assert(offsetof(uniform_t, white_nits) == 112);
++    static_assert(offsetof(uniform_t, nis_enable) == 116);
++    static_assert(offsetof(uniform_t, nis_limit_scale) == 132);
+   }  // namespace
+ 
+   struct core_t::impl_t {
+@@ -85,6 +94,9 @@ namespace pyrowave::linux_gpu {
+     import_diagnostics::device_t diagnostic_device;
+     Vulkan::Program *program = nullptr;
+     Vulkan::ImageHandle planes[3];
++    Vulkan::ImageHandle ram_source_image;
++    Vulkan::BufferHandle ram_staging;
++    int ram_source_width = 0, ram_source_height = 0;
+     Vulkan::ImageHandle cursor_image, gamma_image;
+     std::vector<std::uint8_t> cursor_bytes;
+     std::vector<std::array<std::uint16_t, 4>> gamma_values;
+@@ -245,6 +257,46 @@ namespace pyrowave::linux_gpu {
+       return true;
+     }
+ 
++    bool ensure_ram_source(int width, int height, const std::uint8_t *pixels, int stride) {
++      const std::size_t row_bytes = std::size_t(width) * 4;
++      const std::size_t total_bytes = row_bytes * std::size_t(height);
++      if (!ram_source_image || ram_source_width != width || ram_source_height != height) {
++        auto info = Vulkan::ImageCreateInfo::immutable_2d_image(width, height, VK_FORMAT_B8G8R8A8_UNORM);
++        info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++        info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++        info.layout = Vulkan::ImageLayout::Optimal;
++        ram_source_image = device.create_image(info);
++        if (!ram_source_image) {
++          return false;
++        }
++        ram_source_width = width;
++        ram_source_height = height;
++      }
++      if (!ram_staging || ram_staging->get_create_info().size < total_bytes) {
++        Vulkan::BufferCreateInfo binfo {};
++        binfo.size = total_bytes;
++        binfo.domain = Vulkan::BufferDomain::Host;
++        binfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++        ram_staging = device.create_buffer(binfo);
++        if (!ram_staging) {
++          return false;
++        }
++      }
++      auto *dst = static_cast<std::uint8_t *>(device.map_host_buffer(*ram_staging, Vulkan::MEMORY_ACCESS_WRITE_BIT));
++      if (!dst) {
++        return false;
++      }
++      if (stride == int(row_bytes)) {
++        std::memcpy(dst, pixels, total_bytes);
++      } else {
++        for (int y = 0; y < height; ++y) {
++          std::memcpy(dst + std::size_t(y) * row_bytes, pixels + std::size_t(y) * std::size_t(stride), row_bytes);
++        }
++      }
++      device.unmap_host_buffer(*ram_staging, Vulkan::MEMORY_ACCESS_WRITE_BIT);
++      return true;
++    }
++
+     Vulkan::ImageHandle upload(const void *pixels, int width, int height, int stride, VkFormat format) {
+       auto info = Vulkan::ImageCreateInfo::immutable_2d_image(width, height, format);
+       Vulkan::ImageInitialData data {};
+@@ -420,8 +472,16 @@ namespace pyrowave::linux_gpu {
+     }
+     d.device.next_frame_context();
+     bool used_linear_upload_fallback = false;
+-    auto source = s.surface ? d.prepare_surface(s, error, used_linear_upload_fallback) :
+-                              (s.pixels && s.stride >= s.width * 4 ? d.upload(s.pixels, s.width, s.height, s.stride, VK_FORMAT_B8G8R8A8_UNORM) : Vulkan::ImageHandle {});
++    bool used_ram_staging = false;
++    Vulkan::ImageHandle source;
++    if (s.surface) {
++      source = d.prepare_surface(s, error, used_linear_upload_fallback);
++    } else if (s.pixels && s.stride >= s.width * 4) {
++      if (d.ensure_ram_source(s.width, s.height, s.pixels, s.stride)) {
++        source = d.ram_source_image;
++        used_ram_staging = true;
++      }
++    }
+     if (!source) {
+       if (error.empty()) {
+         error = "no valid capture image";
+@@ -478,7 +538,18 @@ namespace pyrowave::linux_gpu {
+       error = "bitstream allocation failed";
+       return false;
+     }
+-    auto cmd = d.device.request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
++    auto cmd = d.device.request_command_buffer(used_ram_staging ? Vulkan::CommandBuffer::Type::Generic : Vulkan::CommandBuffer::Type::AsyncCompute);
++    if (used_ram_staging) {
++      cmd->image_barrier(*source, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++      cmd->copy_buffer_to_image(*source, *d.ram_staging, 0, {0, 0, 0},
++                                {std::uint32_t(s.width), std::uint32_t(s.height), 1}, 0, 0,
++                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
++      cmd->image_barrier(*source, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++    }
+     const bool source_is_external = linear_upload::requires_external_image_barriers(s.surface != nullptr, used_linear_upload_fallback);
+     if (source_is_external) {
+       cmd->acquire_image_barrier(*source, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_QUEUE_FAMILY_FOREIGN_EXT);
+@@ -497,6 +568,22 @@ namespace pyrowave::linux_gpu {
+     u.matrix = d.config.matrix;
+     u.output_hdr = d.config.hdr;
+     u.white_nits = 100.0f + s.sdr_brightness;
++    if (d.config.nis_enabled) {
++      const float sharpness = std::clamp(d.config.nis_sharpness, 0.0f, 1.0f);
++      const float slider = sharpness - 0.5f;
++      const float max_scale = (slider >= 0.0f) ? 1.25f : 1.75f;
++      const float min_scale = (slider >= 0.0f) ? 1.25f : 1.0f;
++      const float limit_scale = (slider >= 0.0f) ? 1.25f : 1.0f;
++      const float strength_min = std::clamp(0.4f + slider * min_scale * 1.2f, 0.0f, 100.0f);
++      const float strength_max = 1.6f + slider * max_scale * 1.8f;
++      const float limit_min = std::clamp(0.14f + slider * limit_scale * 0.32f, 0.1f, 100.0f);
++      const float limit_max = 0.5f + slider * limit_scale * 0.6f;
++      u.nis_enable = 1;
++      u.nis_strength_min = strength_min;
++      u.nis_strength_scale = strength_max - strength_min;
++      u.nis_limit_min = limit_min;
++      u.nis_limit_scale = limit_max - limit_min;
++    }
+     u.crop = {s.offset_x, s.offset_y, s.width, s.height};
+     u.output = {d.config.width, d.config.height};
+     u.subsampled = !d.config.yuv444;
+diff --git a/src/platform/linux/pyrowave_core.h b/src/platform/linux/pyrowave_core.h
+index 34ae616..dd4ed54 100644
+--- a/src/platform/linux/pyrowave_core.h
++++ b/src/platform/linux/pyrowave_core.h
+@@ -20,6 +20,8 @@ namespace pyrowave::linux_gpu {
+     std::string render_device;
+     std::string truehdr_runtime;
+     bool truehdr_external_sync = true;  // False selects the compatibility CPU-fence path.
++    bool nis_enabled = false;
++    float nis_sharpness = 0.30f;
+   };
+ 
+   struct source_t {
+diff --git a/src/platform/linux/pyrowave_encode.cpp b/src/platform/linux/pyrowave_encode.cpp
+index 400906e..3314076 100644
+--- a/src/platform/linux/pyrowave_encode.cpp
++++ b/src/platform/linux/pyrowave_encode.cpp
+@@ -10,7 +10,10 @@
+   #include "rtx_hdr_runtime.h"
+ #endif
+ 
++#include <algorithm>
++#include <cstdlib>
+ #include <cstring>
++#include <dlfcn.h>
+ #include <limits>
+ 
+ namespace pyrowave::host {
+@@ -19,6 +22,43 @@ namespace pyrowave::host {
+   }
+ 
+   namespace {
++    using gamescope_cursor_snapshot_fn = int (*)(int frame_w, int frame_h, int *out_x, int *out_y, int *out_w, int *out_h, std::uint32_t *out_pixels, int max_dim);
++
++    gamescope_cursor_snapshot_fn lookup_gamescope_cursor_snapshot() {
++      static const auto fn = reinterpret_cast<gamescope_cursor_snapshot_fn>(dlsym(RTLD_DEFAULT, "gamescope_cursor_snapshot"));
++      return fn;
++    }
++
++    bool parse_nis_enabled() {
++      const char *up = std::getenv("SUNSHINE_UPSCALER");
++      if (!up || !up[0]) {
++        return false;
++      }
++      return std::strcmp(up, "nis") == 0 || std::strcmp(up, "1") == 0;
++    }
++
++    float parse_nis_sharpness() {
++      const char *val = std::getenv("SUNSHINE_UPSCALER_SHARPNESS");
++      if (!val || !val[0]) {
++        return 0.30f;
++      }
++      char buf[64];
++      std::size_t i = 0;
++      for (; val[i] && i + 1 < sizeof(buf); ++i) {
++        buf[i] = (val[i] == ',') ? '.' : val[i];
++      }
++      buf[i] = '\0';
++      char *end = nullptr;
++      float s = std::strtof(buf, &end);
++      if (end == buf) {
++        return 0.30f;
++      }
++      if (s > 1.0f && s <= 100.0f) {
++        s /= 100.0f;
++      }
++      return std::clamp(s, 0.0f, 1.0f);
++    }
++
+     linux_gpu::config_t core_config(const session_params_t &p) {
+       linux_gpu::config_t c;
+       c.width = p.width;
+@@ -26,6 +66,8 @@ namespace pyrowave::host {
+       c.yuv444 = p.yuv444;
+       c.ten_bit = p.colorspace.bit_depth > 8;
+       c.hdr = video::colorspace_is_hdr(p.colorspace);
++      c.nis_enabled = parse_nis_enabled();
++      c.nis_sharpness = parse_nis_sharpness();
+ #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
+       if (p.rtx_hdr) {
+         c.truehdr_runtime = SUNSHINE_TRUEHDR_RUNTIME_DIR;
+@@ -79,8 +121,9 @@ namespace pyrowave::host {
+ #endif
+         }
+         std::string capture_device;
+-        if (auto *img = dynamic_cast<egl::img_descriptor_t *>(&image)) {
+-          if (!img->sequence || img->sd.fds[0] < 0) {
++        auto *img = dynamic_cast<egl::img_descriptor_t *>(&image);
++        if (img && img->sd.fds[0] >= 0) {
++          if (!img->sequence) {
+             return 1;
+           }
+           source.surface = &img->sd;
+@@ -113,6 +156,18 @@ namespace pyrowave::host {
+           source.width = image.width;
+           source.height = image.height;
+           source.stride = image.row_pitch;
++          if (auto cursor_fn = lookup_gamescope_cursor_snapshot()) {
++            int cx = 0, cy = 0, cw = 0, ch = 0;
++            if (cursor_fn(source.width, source.height, &cx, &cy, &cw, &ch, gamescope_cursor_buf.data(), 128)) {
++              source.cursor = reinterpret_cast<const std::uint8_t *>(gamescope_cursor_buf.data());
++              source.cursor_width = cw;
++              source.cursor_height = ch;
++              source.cursor_x = cx;
++              source.cursor_y = cy;
++              source.cursor_dst_width = cw;
++              source.cursor_dst_height = ch;
++            }
++          }
+         }
+         std::string detail;
+         if (!core) {
+@@ -126,7 +181,12 @@ namespace pyrowave::host {
+             BOOST_LOG(error) << "PyroWave: " << detail;
+             return -1;
+           }
+-          BOOST_LOG(info) << "PyroWave encoder ready (Linux Vulkan)";
++          BOOST_LOG(info) << "PyroWave encoder ready (Linux Vulkan, device="
++                          << (config.render_device.empty() ? "auto" : config.render_device)
++                          << ", src=" << source.width << "x" << source.height
++                          << ", dst=" << config.width << "x" << config.height
++                          << ", nis=" << (config.nis_enabled ? "on" : "off")
++                          << ", sharpness=" << config.nis_sharpness << ")";
+         }
+         bool records = params.framing == policy::framing_e::records;
+         auto boundary = records ? std::size_t(UINT32_MAX) : protocol::LENGTH_PREFIXED_PACKET_BOUNDARY;
+@@ -172,6 +232,7 @@ namespace pyrowave::host {
+ #endif
+       std::vector<std::uint8_t> scratch;
+       std::vector<linux_gpu::packet_t> packets;
++      std::array<std::uint32_t, 128 * 128> gamescope_cursor_buf {};
+     };
+   }  // namespace
+ 
+diff --git a/src/video.cpp b/src/video.cpp
+index dd792ee..7f4db59 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -6235,10 +6235,13 @@ namespace video {
+     hdr_info = std::make_unique<hdr_info_raw_t>(false);
+     if (colorspace_is_hdr(colorspace)) {
+       SS_HDR_METADATA metadata {};
++#ifdef SUNSHINE_ENABLE_NV_TRUEHDR
+       if (config.rtx_hdr_active) {
+         metadata = synthesize_rtx_hdr_metadata(config.rtx_hdr_peak_nits);
+         hdr_info = std::make_unique<hdr_info_raw_t>(true, metadata);
+-      } else if (display_is_hdr && disp.get_hdr_metadata(metadata)) {
++      } else
++#endif
++      if (display_is_hdr && disp.get_hdr_metadata(metadata)) {
+         hdr_info = std::make_unique<hdr_info_raw_t>(true, metadata);
+       } else {
+         BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
+diff --git a/src_assets/linux/assets/shaders/vulkan/pyrowave.comp b/src_assets/linux/assets/shaders/vulkan/pyrowave.comp
+index 694f401..0785a8c 100644
+--- a/src_assets/linux/assets/shaders/vulkan/pyrowave.comp
++++ b/src_assets/linux/assets/shaders/vulkan/pyrowave.comp
+@@ -18,9 +18,355 @@ layout(std140,set=0,binding=6) uniform Params {
+   int output_hdr;
+   int truehdr_stage; // 1: compose SDR input, 2: sample TrueHDR output
+   float white_nits;
++  int nis_enable;
++  float nis_strength_min;
++  float nis_strength_scale;
++  float nis_limit_min;
++  float nis_limit_scale;
+ } p;
+ layout(std430,set=0,binding=7) writeonly buffer HDRInput { uint sdr_pixels[]; };
+ layout(std430,set=0,binding=8) readonly buffer HDROutput { uint hdr_pixels[]; };
++
++shared vec3 tile_rgb[16][16];
++
++// NVIDIA Image Scaling (NIS) v1.0.3 (MIT License, Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES)
++const float NIS_K_DETECT_RATIO = 2.0 * 1127.0 / 1024.0;
++const float NIS_K_DETECT_THRES = 64.0 / 1024.0;
++const float NIS_K_MIN_CONTRAST_RATIO = 2.0;
++const float NIS_K_RATIO_NORM = 1.0 / (10.0 - 2.0);
++const float NIS_K_CONTRAST_BOOST = 1.0;
++const float NIS_K_EPS = 1.0 / 255.0;
++const float NIS_K_SHARP_START_Y = 0.45;
++const float NIS_K_SHARP_SCALE_Y = 1.0 / (0.9 - 0.45);
++
++const float kNisScale[384] = float[384](
++0.0000, 0.0000, 1.0000, 0.0000, 0.0000, 0.0000,
++0.0029, -0.0127, 1.0000, 0.0132, -0.0034, 0.0000,
++0.0063, -0.0249, 0.9985, 0.0269, -0.0068, 0.0000,
++0.0088, -0.0361, 0.9956, 0.0415, -0.0103, 0.0005,
++0.0117, -0.0474, 0.9932, 0.0562, -0.0142, 0.0005,
++0.0142, -0.0576, 0.9897, 0.0713, -0.0181, 0.0005,
++0.0166, -0.0674, 0.9844, 0.0874, -0.0220, 0.0010,
++0.0186, -0.0762, 0.9785, 0.1040, -0.0264, 0.0015,
++0.0205, -0.0850, 0.9727, 0.1206, -0.0308, 0.0020,
++0.0225, -0.0928, 0.9648, 0.1382, -0.0352, 0.0024,
++0.0239, -0.1006, 0.9575, 0.1558, -0.0396, 0.0029,
++0.0254, -0.1074, 0.9487, 0.1738, -0.0439, 0.0034,
++0.0264, -0.1138, 0.9390, 0.1929, -0.0488, 0.0044,
++0.0278, -0.1191, 0.9282, 0.2119, -0.0537, 0.0049,
++0.0288, -0.1245, 0.9170, 0.2310, -0.0581, 0.0059,
++0.0293, -0.1294, 0.9058, 0.2510, -0.0630, 0.0063,
++0.0303, -0.1333, 0.8926, 0.2710, -0.0679, 0.0073,
++0.0308, -0.1367, 0.8789, 0.2915, -0.0728, 0.0083,
++0.0308, -0.1401, 0.8657, 0.3120, -0.0776, 0.0093,
++0.0313, -0.1426, 0.8506, 0.3330, -0.0825, 0.0103,
++0.0313, -0.1445, 0.8354, 0.3540, -0.0874, 0.0112,
++0.0313, -0.1460, 0.8193, 0.3755, -0.0923, 0.0122,
++0.0313, -0.1470, 0.8022, 0.3965, -0.0967, 0.0137,
++0.0308, -0.1479, 0.7856, 0.4185, -0.1016, 0.0146,
++0.0303, -0.1479, 0.7681, 0.4399, -0.1060, 0.0156,
++0.0298, -0.1479, 0.7505, 0.4614, -0.1104, 0.0166,
++0.0293, -0.1470, 0.7314, 0.4829, -0.1147, 0.0181,
++0.0288, -0.1460, 0.7119, 0.5049, -0.1187, 0.0190,
++0.0278, -0.1445, 0.6929, 0.5264, -0.1226, 0.0200,
++0.0273, -0.1431, 0.6724, 0.5479, -0.1260, 0.0215,
++0.0264, -0.1411, 0.6528, 0.5693, -0.1299, 0.0225,
++0.0254, -0.1387, 0.6323, 0.5903, -0.1328, 0.0234,
++0.0244, -0.1357, 0.6113, 0.6113, -0.1357, 0.0244,
++0.0234, -0.1328, 0.5903, 0.6323, -0.1387, 0.0254,
++0.0225, -0.1299, 0.5693, 0.6528, -0.1411, 0.0264,
++0.0215, -0.1260, 0.5479, 0.6724, -0.1431, 0.0273,
++0.0200, -0.1226, 0.5264, 0.6929, -0.1445, 0.0278,
++0.0190, -0.1187, 0.5049, 0.7119, -0.1460, 0.0288,
++0.0181, -0.1147, 0.4829, 0.7314, -0.1470, 0.0293,
++0.0166, -0.1104, 0.4614, 0.7505, -0.1479, 0.0298,
++0.0156, -0.1060, 0.4399, 0.7681, -0.1479, 0.0303,
++0.0146, -0.1016, 0.4185, 0.7856, -0.1479, 0.0308,
++0.0137, -0.0967, 0.3965, 0.8022, -0.1470, 0.0313,
++0.0122, -0.0923, 0.3755, 0.8193, -0.1460, 0.0313,
++0.0112, -0.0874, 0.3540, 0.8354, -0.1445, 0.0313,
++0.0103, -0.0825, 0.3330, 0.8506, -0.1426, 0.0313,
++0.0093, -0.0776, 0.3120, 0.8657, -0.1401, 0.0308,
++0.0083, -0.0728, 0.2915, 0.8789, -0.1367, 0.0308,
++0.0073, -0.0679, 0.2710, 0.8926, -0.1333, 0.0303,
++0.0063, -0.0630, 0.2510, 0.9058, -0.1294, 0.0293,
++0.0059, -0.0581, 0.2310, 0.9170, -0.1245, 0.0288,
++0.0049, -0.0537, 0.2119, 0.9282, -0.1191, 0.0278,
++0.0044, -0.0488, 0.1929, 0.9390, -0.1138, 0.0264,
++0.0034, -0.0439, 0.1738, 0.9487, -0.1074, 0.0254,
++0.0029, -0.0396, 0.1558, 0.9575, -0.1006, 0.0239,
++0.0024, -0.0352, 0.1382, 0.9648, -0.0928, 0.0225,
++0.0020, -0.0308, 0.1206, 0.9727, -0.0850, 0.0205,
++0.0015, -0.0264, 0.1040, 0.9785, -0.0762, 0.0186,
++0.0010, -0.0220, 0.0874, 0.9844, -0.0674, 0.0166,
++0.0005, -0.0181, 0.0713, 0.9897, -0.0576, 0.0142,
++0.0005, -0.0142, 0.0562, 0.9932, -0.0474, 0.0117,
++0.0005, -0.0103, 0.0415, 0.9956, -0.0361, 0.0088,
++0.0000, -0.0068, 0.0269, 0.9985, -0.0249, 0.0063,
++0.0000, -0.0034, 0.0132, 1.0000, -0.0127, 0.0029
++);
++
++const float kNisUsm[384] = float[384](
++0.0000, -0.6001, 1.2002, -0.6001, 0.0000, 0.0000,
++0.0029, -0.6084, 1.1987, -0.5903, -0.0029, 0.0000,
++0.0049, -0.6147, 1.1958, -0.5791, -0.0068, 0.0005,
++0.0073, -0.6196, 1.1890, -0.5659, -0.0103, 0.0000,
++0.0093, -0.6235, 1.1802, -0.5513, -0.0151, 0.0000,
++0.0112, -0.6265, 1.1699, -0.5352, -0.0195, 0.0005,
++0.0122, -0.6270, 1.1582, -0.5181, -0.0259, 0.0005,
++0.0142, -0.6284, 1.1455, -0.5005, -0.0317, 0.0005,
++0.0156, -0.6265, 1.1274, -0.4790, -0.0386, 0.0005,
++0.0166, -0.6235, 1.1089, -0.4570, -0.0454, 0.0010,
++0.0176, -0.6187, 1.0879, -0.4346, -0.0532, 0.0010,
++0.0181, -0.6138, 1.0659, -0.4102, -0.0615, 0.0015,
++0.0190, -0.6069, 1.0405, -0.3843, -0.0698, 0.0015,
++0.0195, -0.6006, 1.0161, -0.3574, -0.0796, 0.0020,
++0.0200, -0.5928, 0.9893, -0.3286, -0.0898, 0.0024,
++0.0200, -0.5820, 0.9580, -0.2988, -0.1001, 0.0029,
++0.0200, -0.5728, 0.9292, -0.2690, -0.1104, 0.0034,
++0.0200, -0.5620, 0.8975, -0.2368, -0.1226, 0.0039,
++0.0205, -0.5498, 0.8643, -0.2046, -0.1343, 0.0044,
++0.0200, -0.5371, 0.8301, -0.1709, -0.1465, 0.0049,
++0.0195, -0.5239, 0.7944, -0.1367, -0.1587, 0.0054,
++0.0195, -0.5107, 0.7598, -0.1021, -0.1724, 0.0059,
++0.0190, -0.4966, 0.7231, -0.0649, -0.1865, 0.0063,
++0.0186, -0.4819, 0.6846, -0.0288, -0.1997, 0.0068,
++0.0186, -0.4668, 0.6460, 0.0093, -0.2144, 0.0073,
++0.0176, -0.4507, 0.6055, 0.0479, -0.2290, 0.0083,
++0.0171, -0.4370, 0.5693, 0.0859, -0.2446, 0.0088,
++0.0161, -0.4199, 0.5283, 0.1255, -0.2598, 0.0098,
++0.0161, -0.4048, 0.4883, 0.1655, -0.2754, 0.0103,
++0.0151, -0.3887, 0.4497, 0.2041, -0.2910, 0.0107,
++0.0142, -0.3711, 0.4072, 0.2446, -0.3066, 0.0117,
++0.0137, -0.3555, 0.3672, 0.2852, -0.3228, 0.0122,
++0.0132, -0.3394, 0.3262, 0.3262, -0.3394, 0.0132,
++0.0122, -0.3228, 0.2852, 0.3672, -0.3555, 0.0137,
++0.0117, -0.3066, 0.2446, 0.4072, -0.3711, 0.0142,
++0.0107, -0.2910, 0.2041, 0.4497, -0.3887, 0.0151,
++0.0103, -0.2754, 0.1655, 0.4883, -0.4048, 0.0161,
++0.0098, -0.2598, 0.1255, 0.5283, -0.4199, 0.0161,
++0.0088, -0.2446, 0.0859, 0.5693, -0.4370, 0.0171,
++0.0083, -0.2290, 0.0479, 0.6055, -0.4507, 0.0176,
++0.0073, -0.2144, 0.0093, 0.6460, -0.4668, 0.0186,
++0.0068, -0.1997, -0.0288, 0.6846, -0.4819, 0.0186,
++0.0063, -0.1865, -0.0649, 0.7231, -0.4966, 0.0190,
++0.0059, -0.1724, -0.1021, 0.7598, -0.5107, 0.0195,
++0.0054, -0.1587, -0.1367, 0.7944, -0.5239, 0.0195,
++0.0049, -0.1465, -0.1709, 0.8301, -0.5371, 0.0200,
++0.0044, -0.1343, -0.2046, 0.8643, -0.5498, 0.0205,
++0.0039, -0.1226, -0.2368, 0.8975, -0.5620, 0.0200,
++0.0034, -0.1104, -0.2690, 0.9292, -0.5728, 0.0200,
++0.0029, -0.1001, -0.2988, 0.9580, -0.5820, 0.0200,
++0.0024, -0.0898, -0.3286, 0.9893, -0.5928, 0.0200,
++0.0020, -0.0796, -0.3574, 1.0161, -0.6006, 0.0195,
++0.0015, -0.0698, -0.3843, 1.0405, -0.6069, 0.0190,
++0.0015, -0.0615, -0.4102, 1.0659, -0.6138, 0.0181,
++0.0010, -0.0532, -0.4346, 1.0879, -0.6187, 0.0176,
++0.0010, -0.0454, -0.4570, 1.1089, -0.6235, 0.0166,
++0.0005, -0.0386, -0.4790, 1.1274, -0.6265, 0.0156,
++0.0005, -0.0317, -0.5005, 1.1455, -0.6284, 0.0142,
++0.0005, -0.0259, -0.5181, 1.1582, -0.6270, 0.0122,
++0.0005, -0.0195, -0.5352, 1.1699, -0.6265, 0.0112,
++0.0000, -0.0151, -0.5513, 1.1802, -0.6235, 0.0093,
++0.0000, -0.0103, -0.5659, 1.1890, -0.6196, 0.0073,
++0.0005, -0.0068, -0.5791, 1.1958, -0.6147, 0.0049,
++0.0000, -0.0029, -0.5903, 1.1987, -0.6084, 0.0029
++);
++
++float nis_get_y(vec3 rgb) {
++  return dot(vec3(0.2126, 0.7152, 0.0722), rgb);
++}
++
++float nis_calc_lti(float p0, float p1, float p2, float p3, float p4, float p5, int phase_index) {
++  bool selector = (phase_index <= 32);
++  float sel = selector ? p0 : p3;
++  float a_min = min(min(p1, p2), sel);
++  float a_max = max(max(p1, p2), sel);
++  sel = selector ? p2 : p5;
++  float b_min = min(min(p3, p4), sel);
++  float b_max = max(max(p3, p4), sel);
++  float a_cont = a_max - a_min;
++  float b_cont = b_max - b_min;
++  float cont_ratio = max(a_cont, b_cont) / (min(a_cont, b_cont) + NIS_K_EPS);
++  return (1.0 - clamp((cont_ratio - NIS_K_MIN_CONTRAST_RATIO) * NIS_K_RATIO_NORM, 0.0, 1.0)) * NIS_K_CONTRAST_BOOST;
++}
++
++float nis_eval_poly6(float p0, float p1, float p2, float p3, float p4, float p5, int phase_int) {
++  int base = phase_int * 6;
++  float y = kNisScale[base + 0] * p0 + kNisScale[base + 1] * p1 + kNisScale[base + 2] * p2 +
++            kNisScale[base + 3] * p3 + kNisScale[base + 4] * p4 + kNisScale[base + 5] * p5;
++  float y_usm = kNisUsm[base + 0] * p0 + kNisUsm[base + 1] * p1 + kNisUsm[base + 2] * p2 +
++                kNisUsm[base + 3] * p3 + kNisUsm[base + 4] * p4 + kNisUsm[base + 5] * p5;
++  float y_scale = 1.0 - clamp((y - NIS_K_SHARP_START_Y) * NIS_K_SHARP_SCALE_Y, 0.0, 1.0);
++  float y_sharpness = y_scale * p.nis_strength_scale + p.nis_strength_min;
++  y_usm *= y_sharpness;
++  float y_sharpness_limit = (y_scale * p.nis_limit_scale + p.nis_limit_min) * y;
++  y_usm = min(y_sharpness_limit, max(-y_sharpness_limit, y_usm));
++  y_usm *= nis_calc_lti(p0, p1, p2, p3, p4, p5, phase_int);
++  return y + y_usm;
++}
++
++vec4 nis_edge_map(const float sp[36], int r0, int c0) {
++  float p00 = sp[(r0 + 0) * 6 + (c0 + 0)];
++  float p01 = sp[(r0 + 0) * 6 + (c0 + 1)];
++  float p02 = sp[(r0 + 0) * 6 + (c0 + 2)];
++  float p10 = sp[(r0 + 1) * 6 + (c0 + 0)];
++  float p12 = sp[(r0 + 1) * 6 + (c0 + 2)];
++  float p20 = sp[(r0 + 2) * 6 + (c0 + 0)];
++  float p21 = sp[(r0 + 2) * 6 + (c0 + 1)];
++  float p22 = sp[(r0 + 2) * 6 + (c0 + 2)];
++  float g_0 = abs(p00 + p01 + p02 - p20 - p21 - p22);
++  float g_45 = abs(p10 + p00 + p01 - p21 - p22 - p12);
++  float g_90 = abs(p00 + p10 + p20 - p02 - p12 - p22);
++  float g_135 = abs(p10 + p20 + p21 - p01 - p02 - p12);
++  float g_0_90_max = max(g_0, g_90);
++  float g_0_90_min = min(g_0, g_90);
++  float g_45_135_max = max(g_45, g_135);
++  float g_45_135_min = min(g_45, g_135);
++  float denom = g_0_90_max + g_45_135_max;
++  if (denom <= 0.0) return vec4(0.0);
++  float e_0_90 = min(g_0_90_max / denom, 1.0);
++  float e_45_135 = 1.0 - e_0_90;
++  bool c_0_90 = (g_0_90_max > (g_0_90_min * NIS_K_DETECT_RATIO)) && (g_0_90_max > NIS_K_DETECT_THRES) && (g_0_90_max > g_45_135_min);
++  bool c_45_135 = (g_45_135_max > (g_45_135_min * NIS_K_DETECT_RATIO)) && (g_45_135_max > NIS_K_DETECT_THRES) && (g_45_135_max > g_0_90_min);
++  bool c_g_0_90 = (g_0_90_max == g_0);
++  bool c_g_45_135 = (g_45_135_max == g_45);
++  float f_e_0_90 = (c_0_90 && c_45_135) ? e_0_90 : 1.0;
++  float f_e_45_135 = (c_0_90 && c_45_135) ? e_45_135 : 1.0;
++  return vec4(
++    (c_0_90 && c_g_0_90) ? f_e_0_90 : 0.0,
++    (c_0_90 && !c_g_0_90) ? f_e_0_90 : 0.0,
++    (c_45_135 && c_g_45_135) ? f_e_45_135 : 0.0,
++    (c_45_135 && !c_g_45_135) ? f_e_45_135 : 0.0
++  );
++}
++
++float nis_filter_normal(const float sp[36], int fx_int, int fy_int) {
++  int bx = fx_int * 6;
++  int by = fy_int * 6;
++  float h_acc = 0.0;
++  for (int j = 0; j < 6; ++j) {
++    float v_acc = sp[0 * 6 + j] * kNisScale[by + 0] +
++                  sp[1 * 6 + j] * kNisScale[by + 1] +
++                  sp[2 * 6 + j] * kNisScale[by + 2] +
++                  sp[3 * 6 + j] * kNisScale[by + 3] +
++                  sp[4 * 6 + j] * kNisScale[by + 4] +
++                  sp[5 * 6 + j] * kNisScale[by + 5];
++    h_acc += v_acc * kNisScale[bx + j];
++  }
++  return h_acc;
++}
++
++float nis_add_dir_filters(const float sp[36], float fx, float fy, int fx_int, int fy_int, vec4 w) {
++  float f = 0.0;
++  if (w.x > 0.0) {
++    f += nis_eval_poly6(
++      mix(sp[0 * 6 + 2], sp[0 * 6 + 3], fx),
++      mix(sp[1 * 6 + 2], sp[1 * 6 + 3], fx),
++      mix(sp[2 * 6 + 2], sp[2 * 6 + 3], fx),
++      mix(sp[3 * 6 + 2], sp[3 * 6 + 3], fx),
++      mix(sp[4 * 6 + 2], sp[4 * 6 + 3], fx),
++      mix(sp[5 * 6 + 2], sp[5 * 6 + 3], fx),
++      fy_int) * w.x;
++  }
++  if (w.y > 0.0) {
++    f += nis_eval_poly6(
++      mix(sp[2 * 6 + 0], sp[3 * 6 + 0], fy),
++      mix(sp[2 * 6 + 1], sp[3 * 6 + 1], fy),
++      mix(sp[2 * 6 + 2], sp[3 * 6 + 2], fy),
++      mix(sp[2 * 6 + 3], sp[3 * 6 + 3], fy),
++      mix(sp[2 * 6 + 4], sp[3 * 6 + 4], fy),
++      mix(sp[2 * 6 + 5], sp[3 * 6 + 5], fy),
++      fx_int) * w.y;
++  }
++  if (w.z > 0.0) {
++    float pb45 = 0.5 + 0.5 * (fx - fy);
++    float t1 = mix(sp[2 * 6 + 1], sp[1 * 6 + 2], pb45);
++    float t3 = mix(sp[3 * 6 + 2], sp[2 * 6 + 3], pb45);
++    float t5 = mix(sp[4 * 6 + 3], sp[3 * 6 + 4], pb45);
++    pb45 -= 0.5;
++    float ab45 = abs(pb45);
++    float a = (pb45 >= 0.0) ? sp[0 * 6 + 2] : sp[2 * 6 + 0];
++    float b = (pb45 >= 0.0) ? sp[1 * 6 + 3] : sp[3 * 6 + 1];
++    float c = (pb45 >= 0.0) ? sp[2 * 6 + 4] : sp[4 * 6 + 2];
++    float d = (pb45 >= 0.0) ? sp[3 * 6 + 5] : sp[5 * 6 + 3];
++    float t0 = mix(sp[1 * 6 + 1], a, ab45);
++    float t2 = mix(sp[2 * 6 + 2], b, ab45);
++    float t4 = mix(sp[3 * 6 + 3], c, ab45);
++    float t6 = mix(sp[4 * 6 + 4], d, ab45);
++    float pp45 = fx + fy;
++    if (pp45 >= 1.0) {
++      pp45 -= 1.0;
++      f += nis_eval_poly6(t1, t2, t3, t4, t5, t6, clamp(int(pp45 * 64.0), 0, 63)) * w.z;
++    } else {
++      f += nis_eval_poly6(t0, t1, t2, t3, t4, t5, clamp(int(pp45 * 64.0), 0, 63)) * w.z;
++    }
++  }
++  if (w.w > 0.0) {
++    float pb135 = 0.5 * (fx + fy);
++    float t1 = mix(sp[3 * 6 + 1], sp[4 * 6 + 2], pb135);
++    float t3 = mix(sp[2 * 6 + 2], sp[3 * 6 + 3], pb135);
++    float t5 = mix(sp[1 * 6 + 3], sp[2 * 6 + 4], pb135);
++    pb135 -= 0.5;
++    float ab135 = abs(pb135);
++    float a = (pb135 >= 0.0) ? sp[5 * 6 + 2] : sp[3 * 6 + 0];
++    float b = (pb135 >= 0.0) ? sp[4 * 6 + 3] : sp[2 * 6 + 1];
++    float c = (pb135 >= 0.0) ? sp[3 * 6 + 4] : sp[1 * 6 + 2];
++    float d = (pb135 >= 0.0) ? sp[2 * 6 + 5] : sp[0 * 6 + 3];
++    float t0 = mix(sp[4 * 6 + 1], a, ab135);
++    float t2 = mix(sp[3 * 6 + 2], b, ab135);
++    float t4 = mix(sp[2 * 6 + 3], c, ab135);
++    float t6 = mix(sp[1 * 6 + 4], d, ab135);
++    float pp135 = 1.0 + (fx - fy);
++    if (pp135 >= 1.0) {
++      pp135 -= 1.0;
++      f += nis_eval_poly6(t1, t2, t3, t4, t5, t6, clamp(int(pp135 * 64.0), 0, 63)) * w.w;
++    } else {
++      f += nis_eval_poly6(t0, t1, t2, t3, t4, t5, clamp(int(pp135 * 64.0), 0, 63)) * w.w;
++    }
++  }
++  return f;
++}
++
++vec3 sample_source_nis(vec2 uv, ivec2 src_size) {
++  vec3 base = textureLod(source_image, uv, 0.0).rgb;
++  float srcX = uv.x * float(src_size.x) - 0.5;
++  float srcY = uv.y * float(src_size.y) - 0.5;
++  float bx = floor(srcX);
++  float by = floor(srcY);
++  int ix = int(bx);
++  int iy = int(by);
++  float fx = srcX - bx;
++  float fy = srcY - by;
++  int fx_int = clamp(int(fx * 64.0), 0, 63);
++  int fy_int = clamp(int(fy * 64.0), 0, 63);
++  ivec2 min_coord = clamp(p.crop.xy, ivec2(0), src_size - ivec2(1));
++  ivec2 max_coord = clamp(p.crop.xy + p.crop.zw - ivec2(1), min_coord, src_size - ivec2(1));
++  if (p.invert_y != 0) {
++    int old_min_y = min_coord.y;
++    min_coord.y = src_size.y - 1 - max_coord.y;
++    max_coord.y = src_size.y - 1 - old_min_y;
++  }
++  float sp[36];
++  for (int r = 0; r < 6; ++r) {
++    int sy = clamp(iy + r - 2, min_coord.y, max_coord.y);
++    for (int c = 0; c < 6; ++c) {
++      int sx = clamp(ix + c - 2, min_coord.x, max_coord.x);
++      sp[r * 6 + c] = nis_get_y(texelFetch(source_image, ivec2(sx, sy), 0).rgb);
++    }
++  }
++  vec4 e00 = nis_edge_map(sp, 1, 1);
++  vec4 e01 = nis_edge_map(sp, 1, 2);
++  vec4 e10 = nis_edge_map(sp, 2, 1);
++  vec4 e11 = nis_edge_map(sp, 2, 2);
++  vec4 w = mix(mix(e00, e01, fx), mix(e10, e11, fx), fy);
++  float baseWeight = 1.0 - w.x - w.y - w.z - w.w;
++  float opY = nis_filter_normal(sp, fx_int, fy_int) * baseWeight +
++              nis_add_dir_filters(sp, fx, fy, fx_int, fy_int, w);
++  float corr = opY - nis_get_y(base);
++  return clamp(base + vec3(corr), 0.0, 1.0);
++}
++
+ vec3 srgb_to_linear(vec3 c) {
+   return mix(c / 12.92, pow(max((c + 0.055) / 1.055, 0.0), vec3(2.4)), greaterThan(c, vec3(0.04045)));
+ }
+@@ -38,9 +384,14 @@ vec3 sample_rgb(ivec2 pos) {
+     uint v = hdr_pixels[pos.y*p.output_size.x+pos.x];
+     return vec3(v&1023u,(v>>10)&1023u,(v>>20)&1023u)/1023.0;
+   }
+-  vec2 uv = (vec2(p.crop.xy) + (vec2(pos)+0.5)*vec2(p.crop.zw)/vec2(p.output_size)) / vec2(textureSize(source_image,0));
++  ivec2 src_size = textureSize(source_image, 0);
++  vec2 uv = (vec2(p.crop.xy) + (vec2(pos)+0.5)*vec2(p.crop.zw)/vec2(p.output_size)) / vec2(src_size);
+   if (p.invert_y != 0) uv.y = 1.0-uv.y;
+-  vec3 rgb = texture(source_image,uv).rgb;
++  bool do_nis = (p.nis_enable != 0) &&
++                (p.crop.z >= 640 && p.crop.w >= 360) &&
++                (float(p.crop.z) < float(p.output_size.x) * 0.99) &&
++                (float(p.crop.w) < float(p.output_size.y) * 0.99);
++  vec3 rgb = do_nis ? sample_source_nis(uv, src_size) : textureLod(source_image, uv, 0.0).rgb;
+   if (p.use_lut != 0) {
+     float n = float(textureSize(gamma_lut,0).x);
+     vec3 coord = (clamp(rgb,0.0,1.0)*(n-1.0)+0.5)/n;
+@@ -64,19 +415,29 @@ vec3 sample_rgb(ivec2 pos) {
+ }
+ void main() {
+   ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+-  if (any(greaterThanEqual(pos,p.output_size))) return;
+-  vec3 rgb = sample_rgb(pos);
++  uvec2 l = gl_LocalInvocationID.xy;
++  bool in_bounds = all(lessThan(pos, p.output_size));
++  vec3 rgb = in_bounds ? sample_rgb(pos) : vec3(0.0);
+   if (p.truehdr_stage == 1) {
+-    sdr_pixels[pos.y*p.output_size.x+pos.x] = packUnorm4x8(vec4(rgb,1.0));
++    if (in_bounds) {
++      sdr_pixels[pos.y*p.output_size.x+pos.x] = packUnorm4x8(vec4(rgb,1.0));
++    }
+     return;
+   }
+-  imageStore(y_plane,pos,vec4(dot(p.y,vec4(rgb,1.0))));
+-  ivec2 cp=pos;
++  if (in_bounds) {
++    imageStore(y_plane,pos,vec4(dot(p.y,vec4(rgb,1.0))));
++  }
+   if (p.subsampled != 0) {
+-    if ((pos.x&1)!=0 || (pos.y&1)!=0) return;
+-    rgb = (rgb+sample_rgb(pos+ivec2(1,0))+sample_rgb(pos+ivec2(0,1))+sample_rgb(pos+ivec2(1,1)))*0.25;
+-    cp >>= 1;
++    tile_rgb[l.y][l.x] = rgb;
++    barrier();
++    if (!in_bounds || (pos.x&1)!=0 || (pos.y&1)!=0) return;
++    vec3 avg = (tile_rgb[l.y][l.x] + tile_rgb[l.y][l.x + 1u] +
++                tile_rgb[l.y + 1u][l.x] + tile_rgb[l.y + 1u][l.x + 1u]) * 0.25;
++    ivec2 cp = pos >> 1;
++    imageStore(u_plane,cp,vec4(dot(p.u,vec4(avg,1.0))));
++    imageStore(v_plane,cp,vec4(dot(p.v,vec4(avg,1.0))));
++  } else if (in_bounds) {
++    imageStore(u_plane,pos,vec4(dot(p.u,vec4(rgb,1.0))));
++    imageStore(v_plane,pos,vec4(dot(p.v,vec4(rgb,1.0))));
+   }
+-  imageStore(u_plane,cp,vec4(dot(p.u,vec4(rgb,1.0))));
+-  imageStore(v_plane,cp,vec4(dot(p.v,vec4(rgb,1.0))));
+ }

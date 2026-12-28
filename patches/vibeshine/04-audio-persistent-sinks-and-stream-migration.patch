@@ -1,0 +1,223 @@
+diff --git a/src/platform/linux/audio.cpp b/src/platform/linux/audio.cpp
+index 2a14a46..fecd16b 100644
+--- a/src/platform/linux/audio.cpp
++++ b/src/platform/linux/audio.cpp
+@@ -7,6 +7,8 @@
+ #include <optional>
+ #include <sstream>
+ #include <thread>
++#include <unordered_map>
++#include <vector>
+ 
+ // lib includes
+ #include <boost/regex.hpp>
+@@ -313,9 +315,10 @@ namespace platf {
+       }
+ 
+       ~session_audio_control_t() override {
+-        unload_null(index_.stereo);
+-        unload_null(index_.surround51);
+-        unload_null(index_.surround71);
++        // Keep virtual sinks persistent across session transitions.
++        // Destroying sink-sunshine-* emits PulseAudio SINK_REMOVE, which crashes
++        // some Linux voice apps (e.g. QQ's libAVSDKPlugin AudioCapturePulse::OnDeviceRemoved).
++        (void) index_;
+       }
+ 
+     private:
+@@ -602,6 +605,7 @@ namespace platf {
+ 
+         // Count of all virtual sinks that are created by us
+         int nullcount = 0;
++        std::string fallback_host_sink;
+ 
+         cb_t<pa_sink_info *> f = [&](ctx_t::pointer ctx, const pa_sink_info *sink_info, int eol) {
+           if (!sink_info) {
+@@ -609,6 +613,7 @@ namespace platf {
+               BOOST_LOG(error) << "Couldn't get pulseaudio sink info: "sv << pa_strerror(pa_context_errno(ctx));
+ 
+               alarm->ring(-1);
++              return;
+             }
+ 
+             alarm->ring(0);
+@@ -628,6 +633,15 @@ namespace platf {
+             index.surround71 = sink_info->owner_module;
+ 
+             ++nullcount;
++          } else if (sink_info->name) {
++            std::string_view name {sink_info->name};
++            if (name.starts_with("alsa_output.")) {
++              if (fallback_host_sink.empty() || name.find("analog-stereo") != std::string_view::npos) {
++                fallback_host_sink = name;
++              }
++            } else if (fallback_host_sink.empty() && name.starts_with("bluez_output.")) {
++              fallback_host_sink = name;
++            }
+           }
+         };
+ 
+@@ -646,6 +660,10 @@ namespace platf {
+         }
+ 
+         auto sink_name = get_default_sink_name();
++        if ((sink_name.empty() || sink_name.starts_with("sink-sunshine-")) && !fallback_host_sink.empty()) {
++          BOOST_LOG(info) << "Default sink was ["sv << sink_name << "]; using host sink ["sv << fallback_host_sink << "]"sv;
++          sink_name = fallback_host_sink;
++        }
+         sink.host = sink_name;
+ 
+         if (index.stereo == PA_INVALID_INDEX) {
+@@ -755,6 +773,9 @@ namespace platf {
+         if (sink_name.empty()) {
+           sink_name = get_default_sink_name();
+         }
++        if (sink_name.starts_with("sink-sunshine-")) {
++          move_eligible_sink_inputs(sink_name);
++        }
+ 
+         return ::platf::microphone(mapping, channels, sample_rate, frame_size, get_monitor_name(sink_name));
+       }
+@@ -764,6 +785,122 @@ namespace platf {
+         return true;
+       }
+ 
++      void move_eligible_sink_inputs(const std::string &target_sink) {
++        auto is_migratable_sink = [](const std::string &name) -> bool {
++          return name.starts_with("alsa_output.") ||
++                 name.starts_with("bluez_output.") ||
++                 name.starts_with("sink-sunshine-");
++        };
++
++        std::unordered_map<std::uint32_t, std::string> sink_names;
++        std::uint32_t target_idx = PA_INVALID_INDEX;
++        {
++          auto alarm = safe::make_alarm<int>();
++          cb_t<pa_sink_info *> sink_f = [&](ctx_t::pointer ctx, const pa_sink_info *info, int eol) {
++            if (!info) {
++              if (!eol) {
++                BOOST_LOG(warning) << "Couldn't enumerate sinks for stream migration: "sv
++                                   << pa_strerror(pa_context_errno(ctx));
++                alarm->ring(-1);
++                return;
++              }
++              alarm->ring(0);
++              return;
++            }
++            if (info->name) {
++              sink_names.emplace(info->index, info->name);
++              if (target_sink == info->name) {
++                target_idx = info->index;
++              }
++            }
++          };
++          op_t op {pa_context_get_sink_info_list(ctx.get(), cb<pa_sink_info *>, &sink_f)};
++          if (!op) {
++            return;
++          }
++          alarm->wait();
++          if (*alarm->status() || target_idx == PA_INVALID_INDEX) {
++            return;
++          }
++        }
++
++        struct move_item_t {
++          std::uint32_t index;
++          std::string app;
++          std::string from_sink;
++        };
++        std::vector<move_item_t> to_move;
++        {
++          auto alarm = safe::make_alarm<int>();
++          cb_t<pa_sink_input_info *> input_f = [&](ctx_t::pointer ctx, const pa_sink_input_info *info, int eol) {
++            if (!info) {
++              if (!eol) {
++                BOOST_LOG(warning) << "Couldn't enumerate sink-inputs for stream migration: "sv
++                                   << pa_strerror(pa_context_errno(ctx));
++                alarm->ring(-1);
++                return;
++              }
++              alarm->ring(0);
++              return;
++            }
++            if (info->sink == target_idx) {
++              return;
++            }
++            const auto it = sink_names.find(info->sink);
++            if (it == sink_names.end() || !is_migratable_sink(it->second)) {
++              return;
++            }
++            std::string app_name;
++            std::string binary;
++            if (info->proplist) {
++              if (const char *v = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME)) {
++                app_name = v;
++              }
++              if (const char *v = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_PROCESS_BINARY)) {
++                binary = v;
++              }
++            }
++            // Never relocate virtual-mic routing tools such as AudioRelay.
++            if (app_name == "AudioRelay" || binary == "AudioRelay") {
++              return;
++            }
++            to_move.push_back(move_item_t {info->index, app_name.empty() ? binary : app_name, it->second});
++          };
++          op_t op {pa_context_get_sink_input_info_list(ctx.get(), cb<pa_sink_input_info *>, &input_f)};
++          if (!op) {
++            return;
++          }
++          alarm->wait();
++          if (*alarm->status()) {
++            return;
++          }
++        }
++
++        for (const auto &item : to_move) {
++          auto alarm = safe::make_alarm<int>();
++          op_t op {
++            pa_context_move_sink_input_by_name(
++              ctx.get(),
++              item.index,
++              target_sink.c_str(),
++              success_cb,
++              alarm.get()
++            ),
++          };
++          if (!op) {
++            continue;
++          }
++          alarm->wait();
++          if (*alarm->status() == 0) {
++            BOOST_LOG(info) << "Moved audio stream ["sv << item.index << "] ("sv << item.app
++                            << ") from ["sv << item.from_sink << "] to ["sv << target_sink << "]"sv;
++          } else {
++            BOOST_LOG(warning) << "Failed to move audio stream ["sv << item.index << "] ("sv << item.app
++                               << ") to ["sv << target_sink << "]"sv;
++          }
++        }
++      }
++
+       int set_sink(const std::string &sink) override {
+         auto alarm = safe::make_alarm<int>();
+ 
+@@ -790,15 +927,15 @@ namespace platf {
+         }
+ 
+         requested_sink = sink;
++        move_eligible_sink_inputs(sink);
+ 
+         return 0;
+       }
+ 
+       ~server_t() override {
+-        unload_null(index.stereo);
+-        unload_null(index.surround51);
+-        unload_null(index.surround71);
+-
++        // Keep virtual sinks persistent across session transitions and service restarts.
++        // Destroying sink-sunshine-* emits PulseAudio SINK_REMOVE, which crashes
++        // some Linux voice apps (e.g. QQ's libAVSDKPlugin AudioCapturePulse::OnDeviceRemoved).
+         if (worker.joinable()) {
+           pa_context_disconnect(ctx.get());
+ 

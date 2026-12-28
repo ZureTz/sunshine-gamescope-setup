@@ -1,0 +1,49 @@
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 66e80f9..b48b3eb 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -14,6 +14,9 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <filesystem>
++#ifndef _WIN32
++  #include <dlfcn.h>
++#endif
+ #include <format>
+ #include <functional>
+ #include <future>
+@@ -4337,6 +4340,34 @@ namespace nvhttp {
+     const auto advertised_video = video::advertised_encoder_capabilities(true);
+ #endif
+ 
++#ifndef _WIN32
++    if (proc::proc.running() == 0) {
++      if (auto sync_fn = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "gamescope_sync_games_before_applist"))) {
++        sync_fn();
++      }
++      static std::mutex apps_mtime_mutex;
++      static std::filesystem::file_time_type last_loaded_mtime {};
++      static uintmax_t last_loaded_size = 0;
++      std::error_code ec;
++      const std::filesystem::path apps_path {config::stream.file_apps};
++      const auto mtime = std::filesystem::last_write_time(apps_path, ec);
++      const auto fsize = ec ? uintmax_t {0} : std::filesystem::file_size(apps_path, ec);
++      if (!ec) {
++        bool need_refresh = false;
++        {
++          std::scoped_lock lk(apps_mtime_mutex);
++          if (mtime != last_loaded_mtime || fsize != last_loaded_size) {
++            last_loaded_mtime = mtime;
++            last_loaded_size = fsize;
++            need_refresh = true;
++          }
++        }
++        if (need_refresh) {
++          proc::refresh(config::stream.file_apps);
++        }
++      }
++    }
++#endif
+     const auto configured_apps = proc::proc.get_apps();
+     const auto remote_configured_apps = remote_configured_catalogue(configured_apps);
+ 

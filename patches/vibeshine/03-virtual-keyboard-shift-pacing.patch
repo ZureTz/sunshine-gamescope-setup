@@ -1,0 +1,295 @@
+diff --git a/src/input.cpp b/src/input.cpp
+index 6224c09..f2faeaf 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -13,6 +13,7 @@ extern "C" {
+ #include <bitset>
+ #include <chrono>
+ #include <cmath>
++#include <cstdlib>
+ #include <list>
+ #include <thread>
+ #include <unordered_map>
+@@ -935,7 +936,19 @@ namespace input {
+     inject(MODIFIER_SHIFT, input_t::SHIFT, VKEY_SHIFT, VKEY_LSHIFT, VKEY_RSHIFT);
+     inject(MODIFIER_CTRL, input_t::CTRL, VKEY_CONTROL, VKEY_LCONTROL, VKEY_RCONTROL);
+     inject(MODIFIER_ALT, input_t::ALT, VKEY_MENU, VKEY_LMENU, VKEY_RMENU);
++#ifndef _WIN32
++    if (synthetic != 0) {
++      // Give uinput/libinput/Wayland compositors time to observe the modifier
++      // transition before the character key press and before releasing it.
++      std::this_thread::sleep_for(4ms);
++    }
++#endif
+     platf::keyboard_update(platf_input, key.host_key, false, key.flags);
++#ifndef _WIN32
++    if (synthetic != 0) {
++      std::this_thread::sleep_for(4ms);
++    }
++#endif
+     if (synthetic & MODIFIER_SHIFT) {
+       platf::keyboard_update(platf_input, VKEY_SHIFT, true, key.flags);
+     }
+@@ -1000,6 +1013,16 @@ namespace input {
+   void passthrough(std::shared_ptr<input_t> &input, PNV_KEYBOARD_PACKET packet) {
+     const bool release = util::endian::little(packet->header.magic) == KEY_UP_EVENT_MAGIC;
+     const uint16_t key_code = packet->keyCode & 0x00FF;
++    static const bool debug_kbd = std::getenv("SUNSHINE_DEBUG_KEYBOARD") != nullptr;
++    if (debug_kbd) {
++      BOOST_LOG(info)
++        << "[kbd-debug] " << (release ? "UP" : "DOWN")
++        << " raw=0x" << util::hex(static_cast<uint16_t>(packet->keyCode)).to_string_view()
++        << " vk=0x" << util::hex(static_cast<uint8_t>(key_code)).to_string_view()
++        << " mod=0x" << util::hex(static_cast<uint8_t>(packet->modifiers)).to_string_view()
++        << " flags=0x" << util::hex(static_cast<uint8_t>(packet->flags)).to_string_view()
++        << " shortcut=0x" << util::hex(static_cast<uint8_t>(input->shortcutFlags)).to_string_view();
++    }
+     if (passthrough_guide_key(*input, key_code, release)) {
+       return;
+     }
+@@ -1123,6 +1146,15 @@ namespace input {
+     }
+ 
+     int size = util::endian::big(packet->header.size) - sizeof(packet->header.magic);
++    static const bool debug_kbd = std::getenv("SUNSHINE_DEBUG_KEYBOARD") != nullptr;
++    if (debug_kbd) {
++      std::string hex_bytes;
++      for (int i = 0; i < size && i < UTF8_TEXT_EVENT_MAX_COUNT; ++i) {
++        if (i > 0) hex_bytes += ' ';
++        hex_bytes += util::hex(static_cast<uint8_t>(packet->text[i])).to_string_view();
++      }
++      BOOST_LOG(info) << "[kbd-debug] UNICODE len=" << size << " bytes=[" << hex_bytes << ']';
++    }
+     platf::unicode(platf_input, packet->text, size);
+   }
+ 
+diff --git a/src/platform/linux/input/inputtino_keyboard.cpp b/src/platform/linux/input/inputtino_keyboard.cpp
+index 1fb4d0c..8507f56 100644
+--- a/src/platform/linux/input/inputtino_keyboard.cpp
++++ b/src/platform/linux/input/inputtino_keyboard.cpp
+@@ -2,6 +2,13 @@
+  * @file src/platform/linux/input/inputtino_keyboard.cpp
+  * @brief Definitions for inputtino keyboard input handling.
+  */
++// standard includes
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <mutex>
++#include <thread>
++
+ // lib includes
+ #include <boost/locale.hpp>
+ #include <inputtino/input.hpp>
+@@ -160,33 +167,184 @@ namespace platf::keyboard {
+     {KEY_102ND, 0xE2}
+   };
+ 
++  namespace {
++    bool is_modifier_vk(uint16_t vk) {
++      switch (vk) {
++        case 0x10:  // VK_SHIFT
++        case 0xA0:  // VK_LSHIFT
++        case 0xA1:  // VK_RSHIFT
++        case 0x11:  // VK_CONTROL
++        case 0xA2:  // VK_LCONTROL
++        case 0xA3:  // VK_RCONTROL
++        case 0x12:  // VK_MENU
++        case 0xA4:  // VK_LMENU
++        case 0xA5:  // VK_RMENU
++        case 0x5B:  // VK_LWIN
++        case 0x5C:  // VK_RWIN
++          return true;
++        default:
++          return false;
++      }
++    }
++  }  // namespace
++
+   void update(input_raw_t *raw, uint16_t modcode, bool release, uint8_t flags) {
+-    if (raw->keyboard) {
+-      if (release) {
+-        (*raw->keyboard).release(modcode);
+-      } else {
+-        (*raw->keyboard).press(modcode);
++    (void) flags;
++    if (!raw->keyboard) {
++      return;
++    }
++    using clock = std::chrono::steady_clock;
++    static std::mutex pacing_mutex;
++    static clock::time_point last_mod_down {};
++    static clock::time_point last_key_down {};
++    static clock::time_point last_key_up {};
++    static bool last_key_had_mod_burst = false;
++    static const bool debug_kbd = std::getenv("SUNSHINE_DEBUG_KEYBOARD") != nullptr;
++
++    std::scoped_lock lk(pacing_mutex);
++    auto now = clock::now();
++    const bool is_mod = is_modifier_vk(modcode);
++
++    if (!is_mod && !release) {
++      if (last_mod_down.time_since_epoch().count() != 0) {
++        const auto target = last_mod_down + 18ms;
++        if (now < target) {
++          std::this_thread::sleep_until(target);
++          now = clock::now();
++          last_key_had_mod_burst = true;
++        } else {
++          last_key_had_mod_burst = false;
++        }
+       }
++      (*raw->keyboard).press(modcode);
++      last_key_down = now;
++    } else if (!is_mod && release) {
++      if (last_key_had_mod_burst && last_key_down.time_since_epoch().count() != 0) {
++        const auto target = last_key_down + 10ms;
++        if (now < target) {
++          std::this_thread::sleep_until(target);
++          now = clock::now();
++        }
++      }
++      (*raw->keyboard).release(modcode);
++      last_key_up = now;
++    } else if (is_mod && release) {
++      const auto ref = std::max(last_key_down, last_key_up);
++      if (ref.time_since_epoch().count() != 0) {
++        const auto target = ref + 18ms;
++        if (now < target) {
++          std::this_thread::sleep_until(target);
++          now = clock::now();
++        }
++      }
++      last_key_had_mod_burst = false;
++      (*raw->keyboard).release(modcode);
++    } else {
++      (*raw->keyboard).press(modcode);
++      last_mod_down = now;
++    }
++
++    if (debug_kbd) {
++      BOOST_LOG(info) << "[kbd-debug] uinput " << (release ? "RELEASE" : "PRESS")
++                      << " vk=0x" << util::hex(static_cast<uint8_t>(modcode)).to_string_view();
+     }
+   }
+ 
++  namespace {
++    struct ascii_vk_t {
++      uint16_t vk;
++      bool shift;
++    };
++
++    std::optional<ascii_vk_t> ascii_to_vk(char32_t cp) {
++      if (cp >= U'a' && cp <= U'z') {
++        return ascii_vk_t {static_cast<uint16_t>(0x41 + (cp - U'a')), false};
++      }
++      if (cp >= U'A' && cp <= U'Z') {
++        return ascii_vk_t {static_cast<uint16_t>(0x41 + (cp - U'A')), true};
++      }
++      if (cp >= U'0' && cp <= U'9') {
++        return ascii_vk_t {static_cast<uint16_t>(0x30 + (cp - U'0')), false};
++      }
++      switch (cp) {
++        case U' ': return ascii_vk_t {0x20, false};
++        case U'\t': return ascii_vk_t {0x09, false};
++        case U'\n':
++        case U'\r': return ascii_vk_t {0x0D, false};
++        case U'`': return ascii_vk_t {0xC0, false};
++        case U'~': return ascii_vk_t {0xC0, true};
++        case U'!': return ascii_vk_t {0x31, true};
++        case U'@': return ascii_vk_t {0x32, true};
++        case U'#': return ascii_vk_t {0x33, true};
++        case U'$': return ascii_vk_t {0x34, true};
++        case U'%': return ascii_vk_t {0x35, true};
++        case U'^': return ascii_vk_t {0x36, true};
++        case U'&': return ascii_vk_t {0x37, true};
++        case U'*': return ascii_vk_t {0x38, true};
++        case U'(': return ascii_vk_t {0x39, true};
++        case U')': return ascii_vk_t {0x30, true};
++        case U'-': return ascii_vk_t {0xBD, false};
++        case U'_': return ascii_vk_t {0xBD, true};
++        case U'=': return ascii_vk_t {0xBB, false};
++        case U'+': return ascii_vk_t {0xBB, true};
++        case U'[': return ascii_vk_t {0xDB, false};
++        case U'{': return ascii_vk_t {0xDB, true};
++        case U']': return ascii_vk_t {0xDD, false};
++        case U'}': return ascii_vk_t {0xDD, true};
++        case U'\\': return ascii_vk_t {0xDC, false};
++        case U'|': return ascii_vk_t {0xDC, true};
++        case U';': return ascii_vk_t {0xBA, false};
++        case U':': return ascii_vk_t {0xBA, true};
++        case U'\'': return ascii_vk_t {0xDE, false};
++        case U'"': return ascii_vk_t {0xDE, true};
++        case U',': return ascii_vk_t {0xBC, false};
++        case U'<': return ascii_vk_t {0xBC, true};
++        case U'.': return ascii_vk_t {0xBE, false};
++        case U'>': return ascii_vk_t {0xBE, true};
++        case U'/': return ascii_vk_t {0xBF, false};
++        case U'?': return ascii_vk_t {0xBF, true};
++        default: return std::nullopt;
++      }
++    }
++  }  // namespace
++
+   void unicode(input_raw_t *raw, char *utf8, int size) {
+-    if (raw->keyboard) {
+-      /* Reading input text as UTF-8 */
+-      auto utf8_str = boost::locale::conv::to_utf<wchar_t>(utf8, utf8 + size, "UTF-8");
+-      /* Converting to UTF-32 */
+-      auto utf32_str = boost::locale::conv::utf_to_utf<char32_t>(utf8_str);
+-      /* To HEX string */
+-      auto hex_unicode = to_hex(utf32_str);
++    if (!raw->keyboard || !utf8 || size <= 0) {
++      return;
++    }
++    /* Reading input text as UTF-8 and converting to UTF-32 codepoints */
++    auto utf8_str = boost::locale::conv::to_utf<wchar_t>(utf8, utf8 + size, "UTF-8");
++    auto utf32_str = boost::locale::conv::utf_to_utf<char32_t>(utf8_str);
++
++    for (const char32_t cp : utf32_str) {
++      if (const auto mapped = ascii_to_vk(cp)) {
++        if (mapped->shift) {
++          (*raw->keyboard).press(0xA0);  // LEFTSHIFT
++          std::this_thread::sleep_for(18ms);
++        }
++        (*raw->keyboard).press(mapped->vk);
++        std::this_thread::sleep_for(10ms);
++        (*raw->keyboard).release(mapped->vk);
++        if (mapped->shift) {
++          std::this_thread::sleep_for(18ms);
++          (*raw->keyboard).release(0xA0);  // LEFTSHIFT
++        }
++        std::this_thread::sleep_for(4ms);
++        continue;
++      }
++
++      /* Fallback for non-ASCII codepoints: per-codepoint <CTRL>+<SHIFT>+U <hex> <ENTER> */
++      std::basic_string<char32_t> single(1, cp);
++      auto hex_unicode = to_hex(single);
+       BOOST_LOG(verbose) << "Unicode, typing U+"sv << hex_unicode;
+ 
+-      /* pressing <CTRL> + <SHIFT> + U */
+       (*raw->keyboard).press(0xA2);  // LEFTCTRL
+       (*raw->keyboard).press(0xA0);  // LEFTSHIFT
+       (*raw->keyboard).press(0x55);  // U
+       (*raw->keyboard).release(0x55);  // U
++      (*raw->keyboard).release(0xA0);  // LEFTSHIFT
++      (*raw->keyboard).release(0xA2);  // LEFTCTRL
+ 
+-      /* input each HEX character */
+       for (auto &ch : hex_unicode) {
+         auto key_str = "KEY_"s + ch;
+         auto keycode = libevdev_event_code_from_name(EV_KEY, key_str.c_str());
+@@ -198,10 +356,8 @@ namespace platf::keyboard {
+           (*raw->keyboard).release(wincode->second);
+         }
+       }
+-
+-      /* releasing <SHIFT> and <CTRL> */
+-      (*raw->keyboard).release(0xA0);  // LEFTSHIFT
+-      (*raw->keyboard).release(0xA2);  // LEFTCTRL
++      (*raw->keyboard).press(0x0D);  // ENTER
++      (*raw->keyboard).release(0x0D);  // ENTER
+     }
+   }
+ }  // namespace platf::keyboard
