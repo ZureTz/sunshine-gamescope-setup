@@ -22,6 +22,10 @@ Local patches applied on top of upstream [`Nonary/Vibeshine`](https://github.com
    - Fall back `sink.host` to a real hardware output (`alsa_output.*` / `bluez_output.*`) if the default sink was already `sink-sunshine-*` on startup
    - Automatically migrate existing playback streams from hardware / `sink-sunshine-*` sinks to the active streaming sink while leaving `AudioRelay` (`audiorelay-virtual-mic-sink`) untouched (`audio.cpp`)
 
+5. **`05-broadcast-socket-leak-and-cloexec.patch`**
+   - Call `~element_type()` in `safe::shared_t::ref()` when `_construct()` fails (`thread_safe.h`), preventing permanent socket/resource leaks when `start_broadcast()` fails mid-bind (e.g., transient UDP port collision leaving control port `47999` permanently wedged and causing Stage 4 RTSP error 500)
+   - Roll back partially bound `control_server._host`, `video_sock`, and `audio_sock` via `util::fail_guard` in `start_broadcast()`, and mark all three UDP sockets `FD_CLOEXEC` on Linux (`stream.cpp`)
+
 ## Applying & Building
 
 ```sh

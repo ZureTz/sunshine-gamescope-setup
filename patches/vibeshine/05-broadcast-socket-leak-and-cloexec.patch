@@ -1,0 +1,98 @@
+diff --git a/src/stream.cpp b/src/stream.cpp
+index c07bdec..1ea5f5f 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -26,6 +26,10 @@
+ #include <type_traits>
+ #include <unordered_map>
+ 
++#ifndef _WIN32
++  #include <fcntl.h>
++#endif
++
+ // lib includes
+ #include <boost/algorithm/string/predicate.hpp>
+ #include <boost/endian/arithmetic.hpp>
+@@ -3222,11 +3226,38 @@ namespace stream {
+     }
+     auto protocol = net::udp_protocol_for_address(bind_addr);
+ 
++    auto rollback = util::fail_guard([&ctx]() {
++      boost::system::error_code close_ec;
++      if (ctx.audio_sock.is_open()) {
++        ctx.audio_sock.close(close_ec);
++      }
++      if (ctx.video_sock.is_open()) {
++        ctx.video_sock.close(close_ec);
++      }
++      ctx.control_server._host.reset();
++    });
++
++#ifndef _WIN32
++    auto set_cloexec = [](const int fd) {
++      if (fd >= 0) {
++        const int flags = fcntl(fd, F_GETFD);
++        if (flags >= 0) {
++          (void) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
++        }
++      }
++    };
++#endif
++
+     if (ctx.control_server.bind(address_family, control_port)) {
+       BOOST_LOG(error) << "Couldn't bind Control server to port ["sv << control_port << "], likely another process already bound to the port"sv;
+ 
+       return -1;
+     }
++#ifndef _WIN32
++    if (ctx.control_server._host) {
++      set_cloexec(ctx.control_server._host->socket);
++    }
++#endif
+ 
+     ctx.video_sock.open(protocol, ec);
+     if (ec) {
+@@ -3234,6 +3265,9 @@ namespace stream {
+ 
+       return -1;
+     }
++#ifndef _WIN32
++    set_cloexec(ctx.video_sock.native_handle());
++#endif
+ 
+     // Set video socket send buffer size (SO_SENDBUF) to 1MB
+     try {
+@@ -3266,6 +3300,9 @@ namespace stream {
+ 
+       return -1;
+     }
++#ifndef _WIN32
++    set_cloexec(ctx.audio_sock.native_handle());
++#endif
+ 
+     ctx.audio_sock.bind(udp::endpoint(bind_addr, audio_port), ec);
+     if (ec) {
+@@ -3295,6 +3332,7 @@ namespace stream {
+ 
+     ctx.recv_thread = std::thread {recvThread, std::ref(ctx)};
+ 
++    rollback.disable();
+     return 0;
+   }
+ 
+diff --git a/src/thread_safe.h b/src/thread_safe.h
+index ab5f0e6..7b43591 100644
+--- a/src/thread_safe.h
++++ b/src/thread_safe.h
+@@ -714,8 +714,9 @@ namespace safe {
+       std::lock_guard lg {_lock};
+ 
+       if (!_count) {
+-        new (_object_buf.data()) element_type;
+-        if (_construct(*reinterpret_cast<element_type *>(_object_buf.data()))) {
++        auto *obj = new (_object_buf.data()) element_type;
++        if (_construct(*obj)) {
++          obj->~element_type();
+           return ptr_t {nullptr};
+         }
+       }
